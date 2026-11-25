@@ -5,20 +5,39 @@
 # the twin of FIRST-analytics scripts/backfill-gateway-logs.sql: keep them in
 # step.
 #
-# .message is the app's JSONL line on input. `raw` and `message` keep it whole;
-# the parsed fields are merged on top and the line's own `message` becomes
-# `log_message`.
+# .message is the app's JSONL line on input. The parsed fields are merged on
+# top and the line's own `message` becomes `log_message`.
+#
+# The line itself never reaches ClickHouse: the S3 archive is fed before this
+# mapping and keeps every line byte for byte, and ClickHouse holds only the
+# parsed columns. Request and response content (`body` in V2, `prompt` /
+# `result` in V1) is dropped outright; `body_stored` stays, since it says a
+# body was spilled to the prompt store, not what it said.
+#
+# `raw` is the row's delivery identity, not the line. gateway_logs sorts on
+# (stream, ts, id, cityHash64(raw)) and collapses rows with equal keys, so raw
+# must be equal for a redelivered line and distinct for distinct events:
+#   - V2 events: their event_id, unique per emitted event by design
+#   - V1 lines, which carry no event id: the SHA-256 of the line
+# It cannot be empty: V2 lines have no `id`, so an empty raw would merge two
+# events stamped in the same microsecond.
 
-.raw = .message
+fingerprint = sha2(string!(.message), variant: "SHA-256")
 
 parsed, err = parse_json(.message)
 if err == null && is_object(parsed) {
-  . = merge(., object!(parsed))
-  .log_message = .message
-  .message = .raw
+  line = remove!(remove!(remove!(object!(parsed), ["body"]), ["prompt"]), ["result"])
+  . = merge(., line)
+  # The line's own message only: a line without one (V1 request_log and
+  # friends) once copied the whole input line here, content and all.
+  .log_message = string(line.message) ?? ""
+  event_id = string(line.event_id) ?? ""
+  .raw = if event_id != "" { event_id } else { fingerprint }
 } else {
   .unparsed = true
+  .raw = fingerprint
 }
+del(.message)
 
 # user.name and user.id are dotted keys that need remapping; they are
 # not duplicates (different event types).

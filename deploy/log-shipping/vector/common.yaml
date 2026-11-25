@@ -60,7 +60,7 @@ sinks:
     tls:
       ca_file: "SECRET[env.CLICKHOUSE_CA_FILE]"
     # Fields with no column are dropped, not fatal: the table decides what is
-    # queryable, and `raw` keeps the whole line.
+    # queryable, and the S3 archive keeps the whole line.
     skip_unknown_fields: true
     compression: gzip
     # Few large inserts: ClickHouse writes one part per insert.

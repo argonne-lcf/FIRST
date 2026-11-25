@@ -50,9 +50,16 @@ a laptop stack does not start them.
   `InferenceLog`. Access lines, application logs and tracebacks stay in the
   archive. From V1 every line is inserted, as before; one that is not JSON is
   flagged `unparsed`.
+- The line itself stays out of ClickHouse; only its parsed columns go in.
+  Request and response content (`body` in V2, `prompt` / `result` in V1) is
+  dropped outright. Only the S3 archive and the prompt store hold content. A
+  V1 line that is not JSON becomes a row flagged `unparsed`, with no text.
+- `raw` holds each row's delivery identity: the V2 event's `event_id`, or the
+  SHA-256 of a V1 line (V1 lines carry no event id). `gateway_logs` collapses
+  rows on it, so it must never be empty.
 - Each sink has a 1 GB disk buffer and retries forever. A line is marked read
   only after both sinks have it, so a crash re-sends lines and never skips them.
-  A re-sent line is an identical row, which `gateway_logs` collapses; the
+  A re-sent line has the same identity, so `gateway_logs` collapses it; the
   archive may hold it twice.
 
 **`prompt-shipper`** runs `rclone move` every 5 minutes
@@ -188,8 +195,15 @@ a gap:
 3. Disable the host cron that runs `rclone move` on V1 large requests:
    `prompt-shipper-v1` replaces it.
 
-The overlap produces duplicate rows for those minutes. `gateway_logs`
-collapses identical lines, as it already does for Vector's redeliveries.
+The overlap produces duplicate rows for those minutes. The old collector wrote
+the whole line into `raw`, this one writes an event id or line hash, so the two
+copies do not collapse at rest; the healed view hides the duplicates of the
+identified streams for two days only. Once the old collector is stopped,
+delete its copies of the overlap window, which are the rows whose `raw` is a
+JSON line:
+
+    ALTER TABLE analytics.gateway_logs DELETE
+    WHERE ts >= '<overlap start>' AND ts < '<overlap end>' AND startsWith(raw, '{');
 
 ## Retiring V1
 
