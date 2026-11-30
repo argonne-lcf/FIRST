@@ -32,6 +32,16 @@ _VANISH_CHECKED_STATES = [
     ReplicaState.unhealthy.value,
     ReplicaState.terminating.value,
 ]
+# A transition out of a launch-phase state into a running one proves the
+# launch landed on the pilot, so a leftover Placement/Launcher error is stale.
+_LAUNCH_PHASE_STATES = frozenset(
+    {
+        ReplicaState.pending.value,
+        ReplicaState.placed.value,
+        ReplicaState.launching.value,
+    }
+)
+_LAUNCHED_STATES = frozenset({ReplicaState.launching, ReplicaState.ready})
 
 
 def aggregate_state(dep: PilotDeployment) -> PilotDeploymentState:
@@ -455,6 +465,12 @@ class PilotReplicaObserver(Worker):
                 ReplicaState.terminated,
             ):
                 values["stopped_at"] = datetime.now(timezone.utc)
+            if (
+                db_replica.state in _LAUNCH_PHASE_STATES
+                and ri.state in _LAUNCHED_STATES
+                and db_replica.reconcile_failures
+            ):
+                values.update(_clear_launch_errors())
 
         if ri.state_message != db_replica.state_message:
             values["state_message"] = ri.state_message
@@ -587,3 +603,26 @@ class PilotReplicaObserver(Worker):
             ]
             if changed:
                 await sess.execute(sa.update(PilotDeployment), changed)
+
+
+def _clear_launch_errors() -> dict[str, Any]:
+    """
+    Reset values clearing a replica's reconcile error once its launch is
+    confirmed by the pilot.
+
+    The Launcher only clears its own error after a successful reconcile of a
+    `placed` row, so when the launch lands but the observer moves the row on
+    first (e.g. the POST reached the pilot but its response timed out), nothing
+    else would. A replica already scheduled for deletion keeps its error: that
+    one may belong to the Drainer, which is still working on it.
+    """
+    keep = PilotReplica.scheduled_deletion_at.is_not(None)
+    return {
+        col.key: sa.case((keep, col), else_=reset)
+        for col, reset in (
+            (PilotReplica.reconcile_failures, sa.literal(0)),
+            (PilotReplica.reconcile_last_error, sa.null()),
+            (PilotReplica.reconcile_last_traceback, sa.null()),
+            (PilotReplica.reconcile_retry_at, sa.null()),
+        )
+    }

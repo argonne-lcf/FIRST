@@ -1616,3 +1616,110 @@ async def test_status_failure_does_not_terminate_replicas(
     await _make_observer(db, transport).poll()
 
     assert (await _rep(db, "rep-1")).state == ReplicaState.ready.value
+
+
+# ── Stale launch errors ──────────────────────────────────────────────
+
+
+async def _add_failed_replica(
+    sess: AsyncSession,
+    name: str,
+    state: str,
+    scheduled_deletion_at: datetime | None = None,
+) -> None:
+    replica = await _add_replica(sess, name=name, state=state)
+    replica.reconcile_failures = 1
+    replica.reconcile_last_error = "ConnectTimeout (in ReplicaLauncher.reconcile)"
+    replica.reconcile_last_traceback = "Traceback ..."
+    replica.reconcile_retry_at = NOW
+    replica.scheduled_deletion_at = scheduled_deletion_at
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (ReplicaState.placed, ReplicaState.launching),
+        (ReplicaState.placed, ReplicaState.ready),
+        (ReplicaState.launching, ReplicaState.ready),
+    ],
+)
+async def test_confirmed_launch_clears_stale_launch_error(
+    db: async_sessionmaker[AsyncSession], old: ReplicaState, new: ReplicaState
+) -> None:
+    """A launch error left behind when the start request timed out but still
+    landed is cleared once the pilot reports the replica running."""
+    async with db.begin() as sess:
+        await _seed_base(sess)
+        await _add_job(sess)
+        await _add_failed_replica(sess, "rep-1", old.value)
+
+    transport = _make_transport(
+        {
+            "GET /status": httpx.Response(
+                200, json=_status_json([_replica_info(state=new)])
+            )
+        }
+    )
+    await _make_observer(db, transport).poll()
+
+    rep = await _rep(db, "rep-1")
+    assert rep.state == new.value
+    assert rep.reconcile_failures == 0
+    assert rep.reconcile_last_error is None
+    assert rep.reconcile_last_traceback is None
+    assert rep.reconcile_retry_at is None
+
+
+async def test_launch_error_kept_on_failed_or_recovering_replica(
+    db: async_sessionmaker[AsyncSession],
+) -> None:
+    """Only a launch-phase -> running transition clears the error: a failed
+    launch, or an unhealthy -> ready recovery, keeps it."""
+    async with db.begin() as sess:
+        await _seed_base(sess)
+        await _add_job(sess)
+        await _add_failed_replica(sess, "rep-1", ReplicaState.placed.value)
+        await _add_failed_replica(sess, "rep-2", ReplicaState.unhealthy.value)
+
+    transport = _make_transport(
+        {
+            "GET /status": httpx.Response(
+                200,
+                json=_status_json(
+                    [
+                        _replica_info(name="rep-1", state=ReplicaState.error),
+                        _replica_info(name="rep-2", state=ReplicaState.ready),
+                    ]
+                ),
+            )
+        }
+    )
+    await _make_observer(db, transport).poll()
+
+    for name, state in (("rep-1", ReplicaState.error), ("rep-2", ReplicaState.ready)):
+        rep = await _rep(db, name)
+        assert rep.state == state.value
+        assert rep.reconcile_failures == 1
+
+
+async def test_launch_does_not_clear_error_on_draining_replica(
+    db: async_sessionmaker[AsyncSession],
+) -> None:
+    """A replica scheduled for deletion keeps its error, which may be the
+    Drainer's, even as it finishes launching."""
+    async with db.begin() as sess:
+        await _seed_base(sess)
+        await _add_job(sess)
+        await _add_failed_replica(
+            sess, "rep-1", ReplicaState.placed.value, scheduled_deletion_at=NOW
+        )
+
+    transport = _make_transport(
+        {"GET /status": httpx.Response(200, json=_status_json([_replica_info()]))}
+    )
+    await _make_observer(db, transport).poll()
+
+    rep = await _rep(db, "rep-1")
+    assert rep.state == ReplicaState.ready.value
+    assert rep.reconcile_failures == 1
+    assert rep.reconcile_last_error is not None

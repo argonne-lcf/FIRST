@@ -577,3 +577,43 @@ async def test_transport_error_outside_maintenance_raises_as_is(
     ctrl = _make_controller(db, _unreachable)
     with pytest.raises(httpx.ConnectError):
         await ctrl.reconcile(uid)
+
+
+async def test_failure_not_recorded_once_replica_moved_on(
+    db: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the start request fails on our side but the launch landed and the
+    observer already moved the replica past `placed`, the failure is dropped:
+    this controller would never revisit the row to clear it."""
+    monkeypatch.setattr(
+        "first_gateway.services.pilot_control._RETRY_BACKOFF", 0.0, raising=True
+    )
+    async with db.begin() as sess:
+        await _seed_parents(sess)
+        await _insert_deployment(sess)
+        await _insert_job(sess)
+        uid = await _insert_replica(sess)
+
+    ctrl = _make_controller(db, _unreachable)
+    real_reconcile = ctrl.reconcile
+
+    async def reconcile_then_observer_syncs(uid: int) -> None:
+        try:
+            await real_reconcile(uid)
+        finally:
+            # The launch landed and the observer synced it before we got here.
+            async with db.begin() as sess:
+                await sess.execute(
+                    sa.update(PilotReplica)
+                    .where(PilotReplica.uid == uid)
+                    .values(state=ReplicaState.launching.value)
+                )
+
+    ctrl.reconcile = reconcile_then_observer_syncs  # type: ignore[method-assign]
+    await ctrl._reconcile_one(uid)
+
+    replica = await _get_replica(db, uid)
+    assert replica.state == ReplicaState.launching.value
+    assert replica.reconcile_failures == 0
+    assert replica.reconcile_last_error is None

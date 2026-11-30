@@ -161,6 +161,32 @@ class ReplicaLauncher(Controller):
         # penalizing the deployment or draining the replica.
         resp.raise_for_status()
 
+    async def _record_failure(self, uid: int, exc: Exception) -> None:
+        """
+        Record a launch failure only while the replica is still `placed`.
+
+        A start request can fail on our side (e.g. a timeout after the POST was
+        delivered) while the launch still lands, and the PilotReplicaObserver
+        may move the row on before we get here. This controller never revisits
+        a non-placed replica, so a failure recorded then would never clear.
+        """
+        async with self.client_state.db_sessionmaker.begin() as sess:
+            state = await sess.scalar(
+                sa.select(PilotReplica.state)
+                .where(PilotReplica.uid == uid)
+                .with_for_update()
+            )
+            if state != ReplicaState.placed.value:
+                logger.info(
+                    "%s: not recording failure for replica uid=%d, which has "
+                    "moved on to %s",
+                    self.name,
+                    uid,
+                    state,
+                )
+                return
+            await PilotReplica.record_failure(sess, uid, exc, self.failure_site(exc))
+
     async def _mark_launching(self, replica_uid: int, replica_name: str) -> None:
         async with self.client_state.db_sessionmaker.begin() as sess:
             result = await sess.execute(
