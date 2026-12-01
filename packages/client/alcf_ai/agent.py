@@ -68,6 +68,19 @@ OPENCODE_PLUGIN_PACKAGE = "alcf-ai-opencode-plugin"
 # placeholder apiKey and rejected by the gateway.
 OPENCODE_PROVIDER_KEY = f"{PROVIDER_KEY}-federated"
 
+
+def validate_provider_id(provider_id: str) -> None:
+    if not provider_id:
+        raise typer.BadParameter(
+            "Provider ID must not be empty", param_hint="--provider-id"
+        )
+    if "/" in provider_id or any(char.isspace() for char in provider_id):
+        raise typer.BadParameter(
+            "Provider ID must not contain whitespace or '/'",
+            param_hint="--provider-id",
+        )
+
+
 # Command-based provider auth (auto token refresh) requires codex >= 0.118.0.
 _CODEX_AUTH_COMMAND_VERSION = (0, 118, 0)
 
@@ -380,6 +393,15 @@ def _without_plugin(plugins: list[Any]) -> list[Any]:
     return [p for p in plugins if _opencode_plugin_id(p) != OPENCODE_PLUGIN_PACKAGE]
 
 
+def _opencode_plugin_options(
+    token_helper: list[str], provider_id: str | None
+) -> dict[str, Any]:
+    options: dict[str, Any] = {"tokenHelper": token_helper}
+    if provider_id is not None:
+        options["providerIdPattern"] = re.escape(provider_id)
+    return options
+
+
 def _clear_opencode_plugin_cache() -> None:
     """
     Drop opencode's cached copy of the plugin so it installs the current release;
@@ -403,11 +425,12 @@ def _configure_opencode_v1(
     api_key: str,
     models: list[AgentModel],
     token_helper: list[str] | None,
+    provider_id: str | None,
 ) -> None:
     providers = config.setdefault("provider", {})
     # An earlier release wrote the bare key, which the plugin does not match.
     providers.pop(PROVIDER_KEY, None)
-    providers[OPENCODE_PROVIDER_KEY] = {
+    providers[provider_id or OPENCODE_PROVIDER_KEY] = {
         "name": PROVIDER_NAME,
         "npm": "@ai-sdk/openai-compatible",
         "options": {
@@ -421,7 +444,8 @@ def _configure_opencode_v1(
     # opencode installs this npm plugin itself; it injects a refreshed token.
     plugins = _without_plugin(config.get("plugin", []))
     if token_helper:
-        plugins.append([OPENCODE_PLUGIN_PACKAGE, {"tokenHelper": token_helper}])
+        options = _opencode_plugin_options(token_helper, provider_id)
+        plugins.append([OPENCODE_PLUGIN_PACKAGE, options])
     config["plugin"] = plugins
 
 
@@ -431,11 +455,12 @@ def _configure_opencode_v2(
     api_key: str,
     models: list[AgentModel],
     token_helper: list[str] | None,
+    provider_id: str | None,
 ) -> None:
     providers = config.setdefault("providers", {})
     # An earlier release wrote the bare key, which the plugin does not match.
     providers.pop(PROVIDER_KEY, None)
-    providers[OPENCODE_PROVIDER_KEY] = {
+    providers[provider_id or OPENCODE_PROVIDER_KEY] = {
         "name": PROVIDER_NAME,
         "package": "@opencode/ai/providers/openai-compatible",
         "settings": {
@@ -462,7 +487,7 @@ def _configure_opencode_v2(
         plugins.append(
             {
                 "package": OPENCODE_PLUGIN_PACKAGE,
-                "options": {"tokenHelper": token_helper},
+                "options": _opencode_plugin_options(token_helper, provider_id),
             }
         )
     config["plugins"] = plugins
@@ -482,6 +507,7 @@ def _update_opencode_config(
     models: list[AgentModel],
     token_helper: list[str] | None,
     version: str | None,
+    provider_id: str | None = None,
 ) -> None:
     if version is None:
         try:
@@ -492,9 +518,13 @@ def _update_opencode_config(
                 "the V1 configuration schema, which opencode 2 also reads."
             )
     if version is not None and _version_tuple(version) >= (2,):
-        _configure_opencode_v2(config, base_url, api_key, models, token_helper)
+        _configure_opencode_v2(
+            config, base_url, api_key, models, token_helper, provider_id
+        )
     else:
-        _configure_opencode_v1(config, base_url, api_key, models, token_helper)
+        _configure_opencode_v1(
+            config, base_url, api_key, models, token_helper, provider_id
+        )
 
 
 def configure_opencode(
@@ -504,6 +534,7 @@ def configure_opencode(
     *,
     token_helper: list[str] | None = None,
     version: str | None = None,
+    provider_id: str | None = None,
 ) -> Path:
     """
     Register the gateway as an opencode provider, in opencode 2's native
@@ -511,7 +542,9 @@ def configure_opencode(
     """
     path = Path.home() / ".config" / "opencode" / "opencode.jsonc"
     config = _load_json(path)
-    _update_opencode_config(config, base_url, api_key, models, token_helper, version)
+    _update_opencode_config(
+        config, base_url, api_key, models, token_helper, version, provider_id
+    )
 
     _write_json(path, config)
     _clear_opencode_plugin_cache()
@@ -525,11 +558,14 @@ def opencode_environment(
     *,
     token_helper: list[str] | None = None,
     version: str | None = None,
+    provider_id: str | None = None,
 ) -> dict[str, str]:
     """Build an isolated opencode configuration without editing config files."""
     config: dict[str, Any] = {}
-    _update_opencode_config(config, base_url, api_key, [model], token_helper, version)
-    config["model"] = f"{OPENCODE_PROVIDER_KEY}/{model.id}"
+    _update_opencode_config(
+        config, base_url, api_key, [model], token_helper, version, provider_id
+    )
+    config["model"] = f"{provider_id or OPENCODE_PROVIDER_KEY}/{model.id}"
     return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
 
 
@@ -567,11 +603,12 @@ def configure_pi(
     models: list[AgentModel],
     *,
     token_helper: list[str] | None = None,
+    provider_id: str | None = None,
 ) -> Path:
     path = Path.home() / ".pi" / "agent" / "models.json"
     config = _load_json(path)
     providers = config.setdefault("providers", {})
-    providers[PROVIDER_KEY] = {
+    providers[provider_id or PROVIDER_KEY] = {
         "baseUrl": federated_url(base_url),
         "api": "openai-completions",
         # pi runs a "!"-prefixed value as a shell command.
@@ -732,6 +769,7 @@ def configure_codex(
     version: str | None = None,
     fetch_catalog: CatalogFetcher = fetch_codex_catalog,
     profile: str | None = "alcf",
+    provider_id: str | None = None,
 ) -> Path:
     """
     Register the gateway as Codex model providers and generate a version-matched
@@ -779,24 +817,26 @@ def configure_codex(
 
     providers = config.get("model_providers", tomlkit.table())
     assignments: list[tuple[AgentModel, str]] = []
+    base_provider_id = provider_id or PROVIDER_KEY
+    chat_provider_id = f"{base_provider_id}-chat"
     if responses_models:
-        providers[PROVIDER_KEY] = {
+        providers[base_provider_id] = {
             "name": PROVIDER_NAME,
             "base_url": federated_url(base_url),
             **auth,
             "wire_api": "responses",
             "env_http_headers": _codex_session_headers(),
         }
-        assignments += [(m, PROVIDER_KEY) for m in responses_models]
+        assignments += [(m, base_provider_id) for m in responses_models]
     if chat_models:
-        providers[f"{PROVIDER_KEY}-chat"] = {
+        providers[chat_provider_id] = {
             "name": f"{PROVIDER_NAME} (Chat Completions)",
             "base_url": federated_url(base_url),
             **auth,
             "wire_api": "chat",
             "env_http_headers": _codex_session_headers(),
         }
-        assignments += [(m, f"{PROVIDER_KEY}-chat") for m in chat_models]
+        assignments += [(m, chat_provider_id) for m in chat_models]
     config["model_providers"] = providers
 
     # Pick a default model only when the user hasn't already configured one.
@@ -836,12 +876,18 @@ def configure_codex(
     return path
 
 
+def _toml_string(value: str) -> str:
+    """Render a Python string as a TOML basic string."""
+    return tomlkit.string(value).as_string()
+
+
 def codex_launch(
     base_url: str,
     api_key: str,
     model: AgentModel,
     *,
     version: str | None = None,
+    provider_id: str | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Build one-shot Codex settings, leaving existing config files untouched."""
     version = version or codex_version()
@@ -852,18 +898,20 @@ def codex_launch(
             param_hint="--default-model",
         )
     responses = model.supports_responses
-    provider = PROVIDER_KEY if responses else f"{PROVIDER_KEY}-chat"
+    base_provider_id = provider_id or PROVIDER_KEY
+    provider = base_provider_id if responses else f"{base_provider_id}-chat"
     wire_api = "responses" if responses else "chat"
     provider_name = (
         PROVIDER_NAME if responses else f"{PROVIDER_NAME} (Chat Completions)"
     )
+    provider_path = tomlkit.key(["model_providers", provider]).as_string()
     overrides = {
-        "model_provider": json.dumps(provider),
-        f"model_providers.{provider}.name": json.dumps(provider_name),
-        f"model_providers.{provider}.base_url": json.dumps(federated_url(base_url)),
-        f"model_providers.{provider}.wire_api": json.dumps(wire_api),
-        f"model_providers.{provider}.env_key": json.dumps("ALCF_API_KEY"),
-        f"model_providers.{provider}.env_http_headers": (
+        "model_provider": _toml_string(provider),
+        f"{provider_path}.name": _toml_string(provider_name),
+        f"{provider_path}.base_url": _toml_string(federated_url(base_url)),
+        f"{provider_path}.wire_api": _toml_string(wire_api),
+        f"{provider_path}.env_key": _toml_string("ALCF_API_KEY"),
+        f"{provider_path}.env_http_headers": (
             f'{{"{SESSION_HEADER}"="{SESSION_ENV}"}}'
         ),
     }
