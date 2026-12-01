@@ -6,10 +6,11 @@ from httpx import AsyncClient
 
 
 def prometheus_client(ca_crt_file: Path | None) -> AsyncClient:
-    return (
-        AsyncClient(timeout=10.0, verify=str(ca_crt_file))
-        if ca_crt_file is not None
-        else AsyncClient(timeout=10.0)
+    # Prometheus is a neighbor on the internal network: ignore proxy env vars
+    return AsyncClient(
+        timeout=10.0,
+        verify=str(ca_crt_file) if ca_crt_file is not None else True,
+        trust_env=False,
     )
 
 
