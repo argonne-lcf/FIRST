@@ -247,6 +247,79 @@ class AgentConfigurationTests(unittest.TestCase):
         )
         self.assertNotIn(TOKEN, json.dumps(config))
 
+    def test_opencode_v1_custom_provider_prefix_updates_ids_and_plugin(self) -> None:
+        relative = ".config/opencode/opencode.jsonc"
+        self.write(
+            relative,
+            json.dumps(
+                {"provider": {PROVIDER: {"stale": True}, "other": {"keep": True}}}
+            ),
+        )
+        with (
+            patch.object(agent.shutil, "which", return_value="/test/bin/opencode"),
+            patch.object(agent.subprocess, "check_output", return_value="1.4.0"),
+        ):
+            self.configure("opencode", "--provider-prefix", "alcf.")
+
+        config = self.read_json(relative)
+        provider_key = "alcf.minerva-api"
+        self.assertIn(provider_key, config["provider"])
+        self.assertEqual(config["provider"][PROVIDER], {"stale": True})
+        self.assertEqual(config["provider"]["other"], {"keep": True})
+        self.assertEqual(
+            config["provider"][provider_key]["options"]["baseURL"],
+            f"{BASE_URL}minerva/api/v1",
+        )
+        self.assertEqual(
+            config["plugin"],
+            [
+                [
+                    agent.OPENCODE_PLUGIN_PACKAGE,
+                    {
+                        "tokenHelper": HELPER,
+                        "providerIdPattern": r"alcf\..*",
+                    },
+                ]
+            ],
+        )
+
+    def test_opencode_v2_custom_provider_prefix_preserves_existing_providers(
+        self,
+    ) -> None:
+        relative = ".config/opencode/opencode.jsonc"
+        self.write(relative, json.dumps({"providers": {PROVIDER: {"stale": True}}}))
+        with (
+            patch.object(agent.shutil, "which", return_value="/test/bin/opencode"),
+            patch.object(agent.subprocess, "check_output", return_value="2.1.0"),
+        ):
+            self.configure("opencode", "--provider-prefix", "alcf.")
+
+        config = self.read_json(relative)
+        self.assertEqual(config["providers"][PROVIDER], {"stale": True})
+        self.assertIn("alcf.minerva-api", config["providers"])
+
+    def test_opencode_rejects_invalid_provider_prefixes(self) -> None:
+        for prefix in ("", "bad prefix-", "bad/prefix-"):
+            with self.subTest(prefix=prefix):
+                result = self.invoke_configure("opencode", "--provider-prefix", prefix)
+                self.assertEqual(result.exit_code, 2)
+                self.assertIn("Provider prefix must not", result.output)
+
+    def test_provider_prefix_is_rejected_for_agents_without_provider_ids(self) -> None:
+        result = self.invoke_configure(
+            "claude", "--yes", "--provider-prefix", "custom-"
+        )
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("only supported for", result.output)
+
+        for name in ("claude", "aider"):
+            with self.subTest(agent=name):
+                with patch.object(agent.os, "execvpe") as execvpe:
+                    result = self.run_agent(name, "--provider-prefix", "custom-")
+                self.assertEqual(result.exit_code, 2)
+                self.assertIn("only supported for", result.output)
+                execvpe.assert_not_called()
+
     def test_opencode_v2_uses_published_capabilities_and_preserves_settings(
         self,
     ) -> None:
@@ -333,6 +406,19 @@ class AgentConfigurationTests(unittest.TestCase):
         self.assertTrue(model["compat"]["supportsReasoningEffort"])
         self.assertNotIn(TOKEN, json.dumps(config))
 
+    def test_pi_custom_provider_prefix_updates_provider_ids(self) -> None:
+        relative = ".pi/agent/models.json"
+        self.configure("pi", "--provider-prefix", "alcf.")
+
+        config = self.read_json(relative)
+        provider_key = "alcf.minerva-api"
+        self.assertIn(provider_key, config["providers"])
+        self.assertNotIn(PROVIDER, config["providers"])
+        self.assertEqual(
+            config["providers"][provider_key]["baseUrl"],
+            f"{BASE_URL}minerva/api/v1",
+        )
+
     def test_codex_generates_native_responses_provider_profile_and_catalog(
         self,
     ) -> None:
@@ -374,6 +460,22 @@ class AgentConfigurationTests(unittest.TestCase):
         self.catalog_fetch.assert_called_once_with("0.149.1")
         self.assertNotIn(TOKEN, (self.home / ".codex/alcf.config.toml").read_text())
         self.assertFalse((self.home / ".codex/config.toml").exists())
+
+    def test_codex_custom_provider_prefix_updates_profiles_and_catalog(self) -> None:
+        self.configure("codex", "--default-model", MODEL, "--provider-prefix", "alcf.")
+
+        provider_key = "alcf.minerva-api"
+        config = self.read_toml(".codex/alcf.config.toml")
+        self.assertEqual(config["model_provider"], provider_key)
+        self.assertIn(provider_key, config["model_providers"])
+
+        profile = self.read_toml(f".codex/alcf-minerva-{MODEL}.config.toml")
+        self.assertEqual(profile["model_provider"], provider_key)
+        self.assertIn(provider_key, profile["model_providers"])
+        catalog_path = self.home / ".codex/catalogs" / f"{MODEL}.json"
+        self.assertTrue(catalog_path.is_file())
+        self.assertEqual(config["model_catalog_json"], str(catalog_path))
+        self.assertEqual(profile["model_catalog_json"], str(catalog_path))
 
     def test_codex_no_profile_supports_legacy_base_config(self) -> None:
         self.write(".codex/config.toml", 'approval_policy = "on-request"\n')
@@ -681,6 +783,36 @@ class AgentConfigurationTests(unittest.TestCase):
         self.assertIn(MODEL, provider["models"])
         self.assertEqual(settings.read_text(), "invalid existing config")
 
+    def test_run_opencode_custom_provider_prefix_updates_inline_config(self) -> None:
+        with (
+            patch.object(agent.shutil, "which", return_value="/test/bin/opencode"),
+            patch.object(agent.subprocess, "check_output", return_value="2.1.0"),
+            patch.object(agent.os, "execvpe") as execvpe,
+        ):
+            result = self.run_agent(
+                "opencode", "--provider-prefix", "alcf.", "--default-model", MODEL
+            )
+
+        self.assertEqual(result.exit_code, 0, result.output or str(result.exception))
+        env = execvpe.call_args.args[2]
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        provider_key = "alcf.minerva-api"
+        self.assertEqual(config["model"], f"{provider_key}/{MODEL}")
+        self.assertIn(provider_key, config["providers"])
+        self.assertNotIn(PROVIDER, config["providers"])
+        self.assertEqual(
+            config["plugins"],
+            [
+                {
+                    "package": agent.OPENCODE_PLUGIN_PACKAGE,
+                    "options": {
+                        "tokenHelper": HELPER,
+                        "providerIdPattern": r"alcf\..*",
+                    },
+                }
+            ],
+        )
+
     def test_run_opencode_rejects_unavailable_model_before_exec(self) -> None:
         with patch.object(agent.os, "execvpe") as execvpe:
             result = self.run_agent("opencode", "--default-model", "missing-model")
@@ -711,21 +843,57 @@ class AgentConfigurationTests(unittest.TestCase):
                 key, override = argv[index + 1].split("=", 1)
                 overrides[key] = override
         self.assertEqual(overrides["model_provider"], json.dumps(PROVIDER))
+        provider_path = f"model_providers.{PROVIDER}"
         self.assertEqual(
-            overrides[f"model_providers.{PROVIDER}.base_url"],
+            overrides[f"{provider_path}.base_url"],
             json.dumps(f"{BASE_URL}minerva/api/v1"),
         )
         self.assertEqual(
-            overrides[f"model_providers.{PROVIDER}.wire_api"],
+            overrides[f"{provider_path}.wire_api"],
             json.dumps("responses"),
         )
         self.assertEqual(
-            overrides[f"model_providers.{PROVIDER}.env_key"],
+            overrides[f"{provider_path}.env_key"],
             json.dumps("ALCF_API_KEY"),
         )
         self.assertEqual(overrides["model_context_window"], "1048576")
         self.assertEqual(settings.read_text(), "invalid existing config")
         self.catalog_fetch.assert_not_called()
+
+    def test_run_codex_custom_provider_prefix_quotes_toml_keys(self) -> None:
+        with patch.object(agent.os, "execvpe") as execvpe:
+            result = self.run_agent(
+                "codex", "--provider-prefix", "alcf.😀", "--default-model", MODEL
+            )
+
+        self.assertEqual(result.exit_code, 0, result.output or str(result.exception))
+        argv = execvpe.call_args.args[1]
+        overrides = {}
+        for index, value in enumerate(argv):
+            if value == "--config":
+                key, override = argv[index + 1].split("=", 1)
+                overrides[key] = override
+
+        provider_key = "alcf.😀minerva-api"
+        provider_path = f'model_providers."{provider_key}"'
+        self.assertEqual(overrides["model_provider"], f'"{provider_key}"')
+        self.assertEqual(
+            overrides[f"{provider_path}.base_url"],
+            json.dumps(f"{BASE_URL}minerva/api/v1"),
+        )
+        self.assertEqual(
+            overrides[f"{provider_path}.wire_api"], json.dumps("responses")
+        )
+
+    def test_run_codex_profile_rejects_provider_prefix(self) -> None:
+        with patch.object(agent.os, "execvpe") as execvpe:
+            result = self.run_agent(
+                "codex", "--profile", "alcf", "--provider-prefix", "custom-"
+            )
+
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("cannot be combined", result.output)
+        execvpe.assert_not_called()
 
     def test_run_codex_reports_version_detection_failure(self) -> None:
         with (

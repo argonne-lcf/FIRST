@@ -132,6 +132,30 @@ uvx alcf-ai agent run opencode
 Model and cluster selection and argument forwarding work the same way as for
 Claude Code. This does not create or modify `opencode.jsonc`.
 
+### Custom provider prefixes
+
+OpenCode, Codex, and pi generate named provider IDs. Use `--provider-prefix`
+with `agent configure` for any of these harnesses, or with `agent run opencode`
+and `agent run codex`, to replace the default `alcf-inference-service-` prefix.
+Prefixes are literal, so include any desired trailing separator:
+
+```bash
+uvx alcf-ai agent configure opencode --provider-prefix alcf-
+uvx alcf-ai agent run opencode --provider-prefix alcf-
+uvx alcf-ai agent configure codex --provider-prefix alcf-
+uvx alcf-ai agent run codex --provider-prefix alcf-
+uvx alcf-ai agent configure pi --provider-prefix alcf-
+```
+
+For example, these commands generate `alcf-minerva-api` instead of
+`alcf-inference-service-minerva-api`. OpenCode also configures its token-refresh
+plugin to match the custom IDs. Prefixes must be non-empty and cannot contain
+whitespace or `/`.
+
+When using a native Codex profile, set the prefix with `agent configure codex`
+rather than combining it with `agent run codex --profile`. Claude and Aider do
+not generate named provider IDs and do not accept this option.
+
 ### Running Codex
 
 Launch Codex with one-off provider overrides and an environment-based API key:
