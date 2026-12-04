@@ -162,6 +162,33 @@ def test_configure_opencode_token_helper_installs_plugin(
     assert config["plugin"] == ["other-plugin"]
 
 
+def test_configure_opencode_custom_provider_id(
+    home: Path, models: list[AgentModel]
+) -> None:
+    path = home / ".config" / "opencode" / "opencode.jsonc"
+    path.parent.mkdir(parents=True)
+    existing = {"keep": True}
+    path.write_text(
+        json.dumps({"provider": {"alcf-inference-service-federated": existing}})
+    )
+
+    configure_opencode(
+        BASE_URL, "tok", models, token_helper=HELPER, provider_id="custom.example"
+    )
+    config = json.loads(path.read_text())
+    assert config["provider"]["custom.example"]
+    assert config["provider"]["alcf-inference-service-federated"] == existing
+    assert config["plugin"] == [
+        [
+            "alcf-ai-opencode-plugin",
+            {
+                "tokenHelper": HELPER,
+                "providerIdPattern": r"custom\.example",
+            },
+        ]
+    ]
+
+
 def test_configure_pi_token_helper(home: Path, models: list[AgentModel]) -> None:
     helper = ["/path with space/alcf-ai", "auth", "get-access-token"]
     path = configure_pi(BASE_URL, "tok", models, token_helper=helper)
@@ -211,6 +238,14 @@ def test_configure_pi(home: Path, models: list[AgentModel]) -> None:
     assert by_id["google/gemma-4-31B-it"]["api"] == "openai-completions"
 
 
+def test_configure_pi_custom_provider_id(home: Path, models: list[AgentModel]) -> None:
+    path = configure_pi(BASE_URL, "tok", models, provider_id="custom.example")
+
+    providers = json.loads(path.read_text())["providers"]
+    assert list(providers) == ["custom.example"]
+    assert providers["custom.example"]["baseUrl"] == "http://gateway.test/federated/v1"
+
+
 def _fake_catalog(version: str) -> tuple[dict[str, Any], str]:
     return {"models": [{"slug": "gpt-5.4", "supports_parallel_tool_calls": True}]}, (
         f"prompt for {version}"
@@ -253,6 +288,31 @@ def test_configure_codex_splits_providers_by_wire_api(
     )
     assert profile["model_provider"] == "alcf-inference-service"
     assert (home / ".codex" / "alcf-google-gemma-4-31B-it.config.toml").exists()
+
+
+def test_configure_codex_custom_provider_id(
+    home: Path, models: list[AgentModel]
+) -> None:
+    path = configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version="0.90.0",
+        fetch_catalog=_fake_catalog,
+        profile=None,
+        provider_id="custom.example",
+    )
+
+    config = tomlkit.parse(path.read_text())
+    assert config["model_provider"] == "custom.example"
+    assert config["model_providers"]["custom.example"]["wire_api"] == "responses"
+    assert config["model_providers"]["custom.example-chat"]["wire_api"] == "chat"
+
+    profile = tomlkit.parse(
+        (home / ".codex" / "alcf-openai-gpt-oss-120b.config.toml").read_text()
+    )
+    assert profile["model_provider"] == "custom.example"
+    assert profile["model_providers"]["custom.example"]
 
 
 def _model_with_inputs(*modalities: str) -> AgentModel:
@@ -423,6 +483,31 @@ def test_configure_opencode_v2_schema(home: Path, models: list[AgentModel]) -> N
     assert provider["headers"] == {"X-ALCF-Session-ID": "{env:ALCF_SESSION_ID}"}
     assert set(provider["models"]) == {"openai/gpt-oss-120b", "google/gemma-4-31B-it"}
     assert not cached.exists()
+
+
+def test_configure_opencode_v2_custom_provider_id(
+    home: Path, models: list[AgentModel]
+) -> None:
+    path = configure_opencode(
+        BASE_URL,
+        "tok",
+        models,
+        token_helper=HELPER,
+        version="2.0.1",
+        provider_id="custom.example",
+    )
+
+    config = json.loads(path.read_text())
+    assert list(config["providers"]) == ["custom.example"]
+    assert config["plugins"] == [
+        {
+            "package": "alcf-ai-opencode-plugin",
+            "options": {
+                "tokenHelper": HELPER,
+                "providerIdPattern": r"custom\.example",
+            },
+        }
+    ]
 
 
 def test_opencode_v2_model_entry() -> None:
@@ -669,6 +754,32 @@ def test_agent_run_opencode_uses_isolated_federated_config(
     assert not (home / ".config" / "opencode" / "opencode.jsonc").exists()
 
 
+def test_agent_run_opencode_custom_provider_id(
+    home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    calls = _capture_exec(monkeypatch)
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "agent",
+            "run",
+            "opencode",
+            "-m",
+            "gpt-oss-120b",
+            "--provider-id",
+            "custom.example",
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    config = json.loads(calls[0]["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["model"] == "custom.example/openai/gpt-oss-120b"
+    assert list(config["provider"]) == ["custom.example"]
+    assert config["plugin"][0][1]["providerIdPattern"] == r"custom\.example"
+
+
 def test_agent_run_codex_one_shot_and_responses_requirement(
     home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -704,6 +815,35 @@ def test_agent_run_codex_one_shot_and_responses_requirement(
     assert len(calls) == 1
 
 
+def test_agent_run_codex_custom_provider_id(
+    home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    monkeypatch.setattr("alcf_ai.commands.agent.codex_version", lambda: "0.134.0")
+    calls = _capture_exec(monkeypatch)
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "agent",
+            "run",
+            "codex",
+            "-m",
+            "gpt-oss-120b",
+            "--provider-id",
+            "custom.😀",
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    joined_args = "\n".join(calls[0]["args"])
+    assert 'model_provider="custom.😀"' in joined_args
+    assert (
+        'model_providers."custom.😀".base_url="http://gateway.test/federated/v1"'
+        in joined_args
+    )
+
+
 def test_agent_run_codex_profile_checks_version_and_forwards_no_model(
     home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -726,6 +866,45 @@ def test_agent_run_codex_profile_checks_version_and_forwards_no_model(
     )
     assert result.exit_code == 0, result.output
     assert calls[0]["args"] == ["codex", "--profile", "alcf"]
+
+
+def test_provider_id_cli_validation(
+    home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    calls = _capture_exec(monkeypatch)
+    runner = CliRunner()
+
+    cases = [
+        (
+            ["agent", "configure", "claude", "--provider-id", "custom"],
+            "only supported for OpenCode, Codex, and pi",
+        ),
+        (
+            ["agent", "run", "claude", "--provider-id", "custom"],
+            "only supported for OpenCode and Codex",
+        ),
+        (
+            ["agent", "run", "aider", "--provider-id", "custom"],
+            "only supported for OpenCode and Codex",
+        ),
+        (
+            ["agent", "run", "codex", "--profile", "alcf", "--provider-id", "custom"],
+            "--profile cannot be combined with --provider-id",
+        ),
+    ]
+    for args, message in cases:
+        result = runner.invoke(cli, args)
+        assert result.exit_code == 2, (args, result.output)
+        assert message in _plain_output(result.output)
+
+    for provider_id in ("", "bad id", "bad/id"):
+        result = runner.invoke(
+            cli, ["agent", "run", "opencode", "--provider-id", provider_id]
+        )
+        assert result.exit_code == 2, (provider_id, result.output)
+        assert "Provider ID must not" in _plain_output(result.output)
+    assert not calls
 
 
 def test_agent_run_claude_profile_and_model_conflict(
