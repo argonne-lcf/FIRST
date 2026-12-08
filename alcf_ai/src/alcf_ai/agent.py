@@ -1191,6 +1191,11 @@ def configure(
                 param_hint="--no-profile",
             )
 
+    if agent not in ("claude", "codex") and not _is_default_parameter(ctx, "profile"):
+        raise typer.BadParameter(
+            "Profiles are only supported for Claude and Codex",
+            param_hint="--profile",
+        )
     profile_name = None if no_profile else profile
     model = model or default_model_name()
 

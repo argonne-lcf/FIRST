@@ -99,3 +99,27 @@ def test_agent_configure_claude_no_profile_allows_default_profile_name(
 
     assert result.exit_code == 0, result.output
     assert profiles == [None]
+
+
+@pytest.mark.parametrize("agent", ["opencode", "pi"])
+def test_agent_configure_rejects_profile_for_agents_without_profiles(
+    agent: str, monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    cli_module = sys.modules["alcf_ai.cli"]
+    client = SimpleNamespace(
+        base_url="http://gateway.test/",
+        list_endpoints=lambda: {"clusters": ["tara"]},
+        list_models=lambda cluster: [{"id": "mistral-large-4"}],
+    )
+    monkeypatch.setattr(cli_module, "_get_client", lambda: client)
+    monkeypatch.setattr(agent_module, "get_access_token", lambda service: "tok")
+    monkeypatch.setattr(agent_module, f"edit_{agent}", lambda *args: None)
+    runner = CliRunner()
+
+    result = runner.invoke(cli, ["agent", "configure", agent, "--profile", "custom"])
+
+    assert result.exit_code == 2
+    assert "Profiles are only supported" in result.output
+
+    result = runner.invoke(cli, ["agent", "configure", agent], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
