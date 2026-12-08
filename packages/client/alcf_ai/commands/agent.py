@@ -10,7 +10,6 @@ from rich.table import Table
 from ..agent import (
     _AUTO_APPROVE_OVERWRITES,
     AGENT_ENDPOINTS,
-    CONFIGURATORS,
     SESSION_ENV,
     Agent,
     AgentModel,
@@ -23,10 +22,13 @@ from ..agent import (
     codex_version,
     configure_claude,
     configure_codex,
+    configure_opencode,
+    configure_pi,
     opencode_environment,
     require_codex_profile_version,
     select_models,
     token_helper_command,
+    validate_provider_id,
 )
 from ..client import INFERENCE_SERVICE
 from ._shared import console, default_model_name, err_console, fmt_int, get_client
@@ -81,6 +83,13 @@ def run(
             help="Model for the agent (default: $ALCF_AI_MODEL or mistral-large-4)",
         ),
     ] = None,
+    provider_id: Annotated[
+        str | None,
+        typer.Option(
+            "--provider-id",
+            help="Exact provider ID for generated OpenCode or Codex configuration",
+        ),
+    ] = None,
     profile: Annotated[
         str | None,
         typer.Option(
@@ -93,6 +102,15 @@ def run(
 
     Additional arguments after ``--`` are forwarded to the agent.
     """
+    if agent not in ("opencode", "codex"):
+        if not _is_default_parameter(ctx, "provider_id"):
+            raise typer.BadParameter(
+                "--provider-id is only supported for OpenCode and Codex",
+                param_hint="--provider-id",
+            )
+    elif provider_id is not None:
+        validate_provider_id(provider_id)
+
     client = get_client(ctx)
     if profile is not None:
         if agent not in ("claude", "codex"):
@@ -105,6 +123,12 @@ def run(
                 "--profile cannot be combined with --default-model; "
                 "configure the profile to change its model",
                 param_hint="--profile",
+            )
+        if not _is_default_parameter(ctx, "provider_id"):
+            raise typer.BadParameter(
+                "--profile cannot be combined with --provider-id. "
+                "Configure the profile to change its provider ID",
+                param_hint="--provider-id",
             )
 
     model_name = model or default_model_name()
@@ -139,6 +163,7 @@ def run(
                     get_access_token(INFERENCE_SERVICE),
                     selected,
                     token_helper=token_helper_command(),
+                    provider_id=provider_id,
                 )
             )
         case "codex":
@@ -161,6 +186,7 @@ def run(
                         get_access_token(INFERENCE_SERVICE),
                         selected,
                         version=codex_version(),
+                        provider_id=provider_id,
                     )
                     env.update(codex_env)
             except (
@@ -203,6 +229,13 @@ def configure(
             ),
         ),
     ] = None,
+    provider_id: Annotated[
+        str | None,
+        typer.Option(
+            "--provider-id",
+            help="Exact provider ID for generated OpenCode, Codex, or pi configuration",
+        ),
+    ] = None,
     profile: Annotated[
         str,
         typer.Option(
@@ -239,6 +272,15 @@ def configure(
     backends can reuse prompt caches.  For claude, export
     ANTHROPIC_CUSTOM_HEADERS="X-ALCF-Session-ID: <id>" instead.
     """
+    if agent not in ("opencode", "codex", "pi"):
+        if not _is_default_parameter(ctx, "provider_id"):
+            raise typer.BadParameter(
+                "--provider-id is only supported for OpenCode, Codex, and pi",
+                param_hint="--provider-id",
+            )
+    elif provider_id is not None:
+        validate_provider_id(provider_id)
+
     if no_profile:
         if agent not in ("claude", "codex"):
             raise typer.BadParameter(
@@ -283,6 +325,7 @@ def configure(
                 selected,
                 token_helper=token_helper,
                 profile=profile_name,
+                provider_id=provider_id,
             )
         elif agent == "claude":
             path = configure_claude(
@@ -293,11 +336,13 @@ def configure(
                 profile=profile_name,
             )
         else:
-            path = CONFIGURATORS[agent](
+            configurator = configure_opencode if agent == "opencode" else configure_pi
+            path = configurator(
                 str(client.base_url),
                 api_key,
                 selected,
                 token_helper=token_helper,
+                provider_id=provider_id,
             )
     except ConfigLoadError as err:
         err_console.print(f"[red]{err}[/]")

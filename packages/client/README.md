@@ -292,6 +292,28 @@ Use `--profile` only with Codex or Claude Code, and do not combine it with
 a profile's model. Arguments after `--` are forwarded to the agent, for example
 `agent run aider -m openai/gpt-oss-120b -- --yes-always`.
 
+#### Custom provider IDs
+
+Use `--provider-id` to set an exact provider ID for OpenCode, pi, and Codex. The
+option works with `agent configure` for all three harnesses and with `agent run`
+for OpenCode and Codex. Existing IDs remain unchanged when the option is omitted.
+
+```bash
+uvx alcf-ai agent configure opencode --provider-id alcf-federated
+uvx alcf-ai agent configure pi --provider-id alcf-federated
+uvx alcf-ai agent configure codex --provider-id alcf-federated
+uvx alcf-ai agent run opencode --provider-id alcf-federated
+uvx alcf-ai agent run codex --provider-id alcf-federated
+```
+
+OpenCode configures its token-refresh plugin to match the exact custom ID.
+Codex uses `<provider-id>-chat` for chat-only models because each provider has a
+fixed wire API. For a native Codex profile, set the ID with `agent configure
+codex` rather than combining it with `agent run codex --profile`.
+
+Provider IDs must be non-empty and cannot contain whitespace or `/`. Claude and
+Aider do not generate named provider IDs and do not accept this option.
+
 Agents refresh their access token by running `alcf-tokens get-token inference`
 (or `alcf-ai auth get-access-token`); run `alcf-tokens login` when the refresh
 token expires. If neither command can be found, the current token is embedded
