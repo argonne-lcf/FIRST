@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from first_common.schema.pilot import (
     HostGpus,
@@ -113,11 +113,23 @@ async def test_discovery_suppresses_conflicting_hosts_and_expired_rank_samples()
 
 async def test_status_observer_writes_only_current_allocation_ranks() -> None:
     repo = AsyncMock(spec=RedisRepo)
+    # The ordinary status update checks for draining replicas. Keep its
+    # database read local to this monitoring unit test.
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.scalars.return_value = []
     observer = object.__new__(PilotReplicaObserver)
-    observer.client_state = cast(ClientState, SimpleNamespace(redis_repo=repo))
+    observer.client_state = cast(
+        ClientState,
+        SimpleNamespace(redis_repo=repo, db_sessionmaker=Mock(return_value=session)),
+    )
     now = datetime.now(timezone.utc)
     job = PilotJob(
-        uid=1, manager_health="healthy", resources={"hosts": []}, idle_since=now
+        uid=1,
+        name="tara-a",
+        manager_health="healthy",
+        resources={"hosts": []},
+        idle_since=now,
     )
     resources = PilotResources(
         hosts=[HostGpus(hostname=f"node{rank}.example", gpus=[]) for rank in range(3)]
