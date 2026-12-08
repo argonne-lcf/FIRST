@@ -50,7 +50,7 @@ The `docker-compose.yml` includes:
 ### Core Services
 
 - **inference-gateway**: Django API application (internal port 8000)
-- **postgres**: PostgreSQL 15 database (internal port 5432)
+- **postgres**: PostgreSQL 18 database (internal port 5432)
 - **redis**: Redis 7 cache (internal port 6379)
 - **nginx**: Reverse proxy (internal port 80 exposed to localhost port 8000)
 
@@ -132,6 +132,54 @@ docker-compose exec inference-gateway /bin/bash
 ```bash
 docker-compose exec inference-gateway python manage.py <command>
 ```
+
+## Upgrading from PostgreSQL 15
+
+PostgreSQL major upgrades require a logical data migration. PostgreSQL 18 cannot directly use a PostgreSQL 15 `PGDATA` directory. The Compose file therefore uses the PostgreSQL 18 image layout: the volume is mounted at `/var/lib/postgresql`, and the new cluster lives in `/var/lib/postgresql/18/docker`.
+
+!!! warning "Back up before upgrading"
+    Do not run `docker-compose down -v` or delete the existing `postgres_data` volume. Keep it and the logical backup until the restored database has been verified.
+
+1. While the PostgreSQL 15 container is still running, create and validate a custom-format backup:
+
+    ```bash
+    cd deploy/docker
+    docker-compose exec -T postgres sh -c \
+      'pg_dump --format=custom --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
+      > postgres-15-backup.dump
+    docker-compose exec -T postgres pg_restore --list \
+      < postgres-15-backup.dump > /dev/null
+    ```
+
+2. Stop the old services without deleting volumes:
+
+    ```bash
+    docker-compose down
+    ```
+
+3. Start PostgreSQL 18. Check its logs and wait for initialization to finish:
+
+    ```bash
+    docker-compose up -d postgres
+    docker-compose logs postgres
+    ```
+
+4. Restore the application database into the new cluster:
+
+    ```bash
+    docker-compose exec -T postgres sh -c \
+      'pg_restore --clean --if-exists --no-owner --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
+      < postgres-15-backup.dump
+    ```
+
+5. Start the remaining services, apply any newer migrations, and verify the application:
+
+    ```bash
+    docker-compose up -d --build
+    docker-compose exec inference-gateway python manage.py migrate
+    ```
+
+The `pg_dump` backup covers one application database, not cluster-wide roles or settings. Deployments with additional databases or custom roles also need a `pg_dumpall`-based migration. See the [PostgreSQL upgrade documentation](https://www.postgresql.org/docs/18/upgrading.html) and the [official image's `PGDATA` notes](https://hub.docker.com/_/postgres) before migrating a production deployment.
 
 ## Updating the Deployment
 
