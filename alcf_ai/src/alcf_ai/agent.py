@@ -157,8 +157,22 @@ def _select_model(client: InferenceClient, cluster: str, model: str) -> dict[str
     )
 
 
-def _provider_key(cluster_name: str, framework: str) -> str:
-    return f"{PROVIDER_PREFIX}{cluster_name}-{framework}"
+def _provider_key(
+    cluster_name: str, framework: str, provider_prefix: str = PROVIDER_PREFIX
+) -> str:
+    return f"{provider_prefix}{cluster_name}-{framework}"
+
+
+def _validate_provider_prefix(provider_prefix: str) -> None:
+    if not provider_prefix:
+        raise typer.BadParameter(
+            "Provider prefix must not be empty", param_hint="--provider-prefix"
+        )
+    if "/" in provider_prefix or any(char.isspace() for char in provider_prefix):
+        raise typer.BadParameter(
+            "Provider prefix must not contain whitespace or '/'",
+            param_hint="--provider-prefix",
+        )
 
 
 def _provider_name(cluster_name: str, framework: str) -> str:
@@ -202,6 +216,15 @@ def _token_helper_command() -> list[str] | None:
 
 # npm package (alcf-ai-opencode-plugin) that injects a refreshed token.
 OPENCODE_PLUGIN_PACKAGE = "alcf-ai-opencode-plugin"
+
+
+def _opencode_plugin_options(
+    token_helper: list[str], provider_prefix: str
+) -> dict[str, Any]:
+    options: dict[str, Any] = {"tokenHelper": token_helper}
+    if provider_prefix != PROVIDER_PREFIX:
+        options["providerIdPattern"] = f"{re.escape(provider_prefix)}.*"
+    return options
 
 
 def _opencode_plugin_id(entry: Any) -> str:
@@ -382,6 +405,7 @@ def generate_codex_model_configs(
     model_infos: dict[str, list[dict[str, Any]]],
     version: str,
     providers: dict[str, Any] | None = None,
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> dict[tuple[str, str], Path]:
     """Build Codex model catalogs and per-model config files for exposed models."""
     _CODEX_HOME = _codex_home()
@@ -408,7 +432,7 @@ def generate_codex_model_configs(
                 and "responses" not in protocols
             ):
                 continue
-            provider_key = _provider_key(cluster_name, framework)
+            provider_key = _provider_key(cluster_name, framework, provider_prefix)
             for model in group:
                 caps = _merge_capabilities(model)
                 if (
@@ -459,6 +483,7 @@ def _edit_opencode_v1(
     base_url: URL,
     api_key: str,
     model_infos: dict[str, list[dict[str, Any]]],
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> None:
     token_helper = _token_helper_command()
     providers = config.get("provider", {})
@@ -504,7 +529,7 @@ def _edit_opencode_v1(
                 if m_id := model.get("id"):
                     entries[m_id] = entry
 
-            providers[_provider_key(cluster_name, framework)] = {
+            providers[_provider_key(cluster_name, framework, provider_prefix)] = {
                 "name": _provider_name(cluster_name, framework),
                 "npm": "@ai-sdk/openai-compatible",
                 "options": {
@@ -526,7 +551,12 @@ def _edit_opencode_v1(
         if _opencode_plugin_id(p) != OPENCODE_PLUGIN_PACKAGE
     ]
     if token_helper:
-        plugins.append([OPENCODE_PLUGIN_PACKAGE, {"tokenHelper": token_helper}])
+        plugins.append(
+            [
+                OPENCODE_PLUGIN_PACKAGE,
+                _opencode_plugin_options(token_helper, provider_prefix),
+            ]
+        )
     config["plugin"] = plugins
 
 
@@ -535,6 +565,7 @@ def _edit_opencode_v2(
     base_url: URL,
     api_key: str,
     model_infos: dict[str, list[dict[str, Any]]],
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> None:
     token_helper = _token_helper_command()
     providers = config.get("providers", {})
@@ -577,7 +608,7 @@ def _edit_opencode_v2(
                 if m_id := model.get("id"):
                     entries[m_id] = entry
 
-            providers[_provider_key(cluster_name, framework)] = {
+            providers[_provider_key(cluster_name, framework, provider_prefix)] = {
                 "name": _provider_name(cluster_name, framework),
                 "package": "@opencode/ai/providers/openai-compatible",
                 "settings": {
@@ -611,7 +642,7 @@ def _edit_opencode_v2(
         plugins.append(
             {
                 "package": OPENCODE_PLUGIN_PACKAGE,
-                "options": {"tokenHelper": token_helper},
+                "options": _opencode_plugin_options(token_helper, provider_prefix),
             }
         )
     config["plugins"] = plugins
@@ -651,14 +682,15 @@ def edit_opencode(
     base_url: URL,
     api_key: str,
     model_infos: dict[str, list[dict[str, Any]]],
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> None:
     path = Path.home() / ".config" / "opencode" / "opencode.jsonc"
     config = _load_json_config(path)
 
     if _opencode_supports_v2():
-        _edit_opencode_v2(config, base_url, api_key, model_infos)
+        _edit_opencode_v2(config, base_url, api_key, model_infos, provider_prefix)
     else:
-        _edit_opencode_v1(config, base_url, api_key, model_infos)
+        _edit_opencode_v1(config, base_url, api_key, model_infos, provider_prefix)
 
     _write_json_config(path, config)
     _clear_opencode_plugin_cache()
@@ -671,15 +703,16 @@ def _opencode_environment(
     api_key: str,
     cluster: str,
     model_info: dict[str, Any],
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> dict[str, str]:
     config: dict[str, Any] = {}
     model_infos = {cluster: [model_info]}
     if _opencode_supports_v2():
-        _edit_opencode_v2(config, base_url, api_key, model_infos)
+        _edit_opencode_v2(config, base_url, api_key, model_infos, provider_prefix)
     else:
-        _edit_opencode_v1(config, base_url, api_key, model_infos)
+        _edit_opencode_v1(config, base_url, api_key, model_infos, provider_prefix)
 
-    provider = _provider_key(cluster, model_info["framework"])
+    provider = _provider_key(cluster, model_info["framework"], provider_prefix)
     config["model"] = f"{provider}/{model_info['id']}"
     return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
 
@@ -688,6 +721,7 @@ def edit_pi(
     base_url: URL,
     api_key: str,
     model_infos: dict[str, list[dict[str, Any]]],
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> None:
     path = Path.home() / ".pi" / "agent" / "models.json"
     config = _load_json_config(path)
@@ -746,7 +780,7 @@ def edit_pi(
 
                 entries.append(entry)
 
-            providers[_provider_key(cluster_name, framework)] = {
+            providers[_provider_key(cluster_name, framework, provider_prefix)] = {
                 "baseUrl": f"{base_url}{cluster_name}/{framework}/v1",
                 "api": "openai-completions",
                 "apiKey": f"!{shlex.join(token_helper)}"
@@ -777,6 +811,7 @@ def edit_codex(
     default_model: str,
     default_cluster: str,
     profile: str | None = "alcf",
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> None:
     path = (
         _codex_profile_path(profile)
@@ -833,16 +868,22 @@ def edit_codex(
                 }
             else:
                 provider["experimental_bearer_token"] = api_key
-            providers[_provider_key(cluster_name, framework)] = provider
+            providers[_provider_key(cluster_name, framework, provider_prefix)] = (
+                provider
+            )
 
     config["model_providers"] = providers
 
     # Pick a default model only when the user hasn't already configured one;
     # never override an existing model/model_provider selection.
     config.setdefault("model", default_model)
-    config.setdefault("model_provider", _provider_key(default_cluster, "api"))
+    config.setdefault(
+        "model_provider", _provider_key(default_cluster, "api", provider_prefix)
+    )
 
-    catalog_paths = generate_codex_model_configs(model_infos, version, providers)
+    catalog_paths = generate_codex_model_configs(
+        model_infos, version, providers, provider_prefix
+    )
     if catalog_path := catalog_paths.get((config["model_provider"], config["model"])):
         config["model_catalog_json"] = str(catalog_path)
 
@@ -855,11 +896,17 @@ def edit_codex(
         logger.info(f"Load it with `alcf-ai agent run codex --profile {profile}`")
 
 
+def _toml_string(value: str) -> str:
+    """Render a Python string as a TOML basic string."""
+    return tomlkit.string(value).as_string()
+
+
 def _codex_launch(
     base_url: URL,
     api_key: str,
     cluster: str,
     model_info: dict[str, Any],
+    provider_prefix: str = PROVIDER_PREFIX,
 ) -> tuple[dict[str, str], list[str]]:
     version = _codex_version()
     version_tuple = tuple(map(int, version.split("-")[0].split(".")))
@@ -877,18 +924,17 @@ def _codex_launch(
         wire_api = "responses" if "responses" in protocols else "chat"
 
     framework = model_info["framework"]
-    provider = _provider_key(cluster, framework)
+    provider = _provider_key(cluster, framework, provider_prefix)
+    provider_path = tomlkit.key(["model_providers", provider]).as_string()
     overrides = {
-        "model_provider": json.dumps(provider),
-        f"model_providers.{provider}.name": json.dumps(
-            _provider_name(cluster, framework)
-        ),
-        f"model_providers.{provider}.base_url": json.dumps(
+        "model_provider": _toml_string(provider),
+        f"{provider_path}.name": _toml_string(_provider_name(cluster, framework)),
+        f"{provider_path}.base_url": _toml_string(
             f"{base_url}{cluster}/{framework}/v1"
         ),
-        f"model_providers.{provider}.wire_api": json.dumps(wire_api),
-        f"model_providers.{provider}.env_key": json.dumps("ALCF_API_KEY"),
-        f"model_providers.{provider}.env_http_headers": (
+        f"{provider_path}.wire_api": _toml_string(wire_api),
+        f"{provider_path}.env_key": _toml_string("ALCF_API_KEY"),
+        f"{provider_path}.env_http_headers": (
             '{"X-ALCF-Session-ID"="ALCF_SESSION_ID"}'
         ),
     }
@@ -1022,6 +1068,13 @@ def run(
             help="Cluster serving the model",
         ),
     ] = DEFAULT_CLUSTER,
+    provider_prefix: Annotated[
+        str,
+        typer.Option(
+            "--provider-prefix",
+            help="Prefix for generated provider IDs (include any trailing separator)",
+        ),
+    ] = PROVIDER_PREFIX,
     profile: Annotated[
         str | None,
         typer.Option(
@@ -1034,6 +1087,14 @@ def run(
 
     Additional arguments after ``--`` are forwarded to the agent.
     """
+    if agent not in ("opencode", "codex"):
+        if ctx.get_parameter_source("provider_prefix") != ParameterSource.DEFAULT:
+            raise typer.BadParameter(
+                "--provider-prefix is only supported for OpenCode and Codex",
+                param_hint="--provider-prefix",
+            )
+    else:
+        _validate_provider_prefix(provider_prefix)
     from .cli import _get_client
 
     client = _get_client()
@@ -1048,6 +1109,15 @@ def run(
                 "--profile cannot be combined with --default-model or "
                 "--default-cluster; configure the profile to change its model",
                 param_hint="--profile",
+            )
+        if (
+            agent == "codex"
+            and ctx.get_parameter_source("provider_prefix") != ParameterSource.DEFAULT
+        ):
+            raise typer.BadParameter(
+                "--profile cannot be combined with --provider-prefix. "
+                "Configure the profile to change its provider prefix",
+                param_hint="--provider-prefix",
             )
     model = model or default_model_name()
 
@@ -1080,6 +1150,7 @@ def run(
                     get_access_token(INFERENCE_SERVICE),
                     cluster,
                     model_info,
+                    provider_prefix,
                 )
             )
         case "codex":
@@ -1102,6 +1173,7 @@ def run(
                         get_access_token(INFERENCE_SERVICE),
                         cluster,
                         model_info,
+                        provider_prefix,
                     )
                     env.update(codex_env)
             except (
@@ -1153,6 +1225,13 @@ def configure(
             help="Cluster serving the default model (codex and claude)",
         ),
     ] = DEFAULT_CLUSTER,
+    provider_prefix: Annotated[
+        str,
+        typer.Option(
+            "--provider-prefix",
+            help="Prefix for generated provider IDs (include any trailing separator)",
+        ),
+    ] = PROVIDER_PREFIX,
     profile: Annotated[
         str,
         typer.Option(
@@ -1179,6 +1258,14 @@ def configure(
     """
     Generates a configuration template for the given agent.
     """
+    if agent not in ("opencode", "codex", "pi"):
+        if ctx.get_parameter_source("provider_prefix") != ParameterSource.DEFAULT:
+            raise typer.BadParameter(
+                "--provider-prefix is only supported for OpenCode, Codex, and pi",
+                param_hint="--provider-prefix",
+            )
+    else:
+        _validate_provider_prefix(provider_prefix)
     if no_profile:
         if agent not in ("claude", "codex"):
             raise typer.BadParameter(
@@ -1214,13 +1301,19 @@ def configure(
     try:
         match agent:
             case "opencode":
-                edit_opencode(client.base_url, api_key, model_infos)
+                edit_opencode(client.base_url, api_key, model_infos, provider_prefix)
             case "codex":
                 edit_codex(
-                    client.base_url, api_key, model_infos, model, cluster, profile_name
+                    client.base_url,
+                    api_key,
+                    model_infos,
+                    model,
+                    cluster,
+                    profile_name,
+                    provider_prefix,
                 )
             case "pi":
-                edit_pi(client.base_url, api_key, model_infos)
+                edit_pi(client.base_url, api_key, model_infos, provider_prefix)
             case "claude":
                 model_info = next(
                     (m for m in model_infos.get(cluster, []) if m.get("id") == model),
