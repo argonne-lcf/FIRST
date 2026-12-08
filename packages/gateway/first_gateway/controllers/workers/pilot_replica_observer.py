@@ -336,6 +336,18 @@ class PilotReplicaObserver(Worker):
             job.uid, PilotJobRuntime(resources=status.resources)
         )
 
+        # If a job only has draining replicas, consider it idle so qdel can
+        # free up nodes after the idle limit.
+        async with self.client_state.db_sessionmaker() as sess:
+            draining = set(
+                await sess.scalars(
+                    sa.select(PilotReplica.name).where(
+                        PilotReplica.pilot_job_name == job.name,
+                        PilotReplica.scheduled_deletion_at.is_not(None),
+                        PilotReplica.deleted_at.is_(None),
+                    )
+                )
+            )
         has_running = any(
             replica.state
             in (
@@ -344,6 +356,7 @@ class PilotReplicaObserver(Worker):
                 ReplicaState.ready,
                 ReplicaState.unhealthy,
             )
+            and replica.name not in draining
             for replica in status.replicas
         )
 

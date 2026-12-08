@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from abc import abstractmethod
 from time import monotonic
@@ -67,6 +68,10 @@ class Controller(Worker):
 
     resource_type: ClassVar[type[ResourceRow]]
     max_backoff_seconds: ClassVar[float] = 3600.0
+    # How many rows one tick reconciles at once. Serial by default; raise it
+    # only where reconcile() is safe to overlap across distinct rows and spends
+    # its time waiting on slow I/O.
+    max_concurrency: ClassVar[int] = 1
 
     @abstractmethod
     async def reconcile(self, uid: int) -> None: ...
@@ -100,9 +105,25 @@ class Controller(Worker):
 
         ACTIONABLE_ROWS.labels(self.name).set(len(ids))
 
-        for uid in ids:
-            hb.beat()
-            await self._reconcile_one(uid)
+        if self.max_concurrency <= 1:
+            for uid in ids:
+                hb.beat()
+                await self._reconcile_one(uid)
+            return
+
+        # A slot frees at least once per reconcile, so beating on entry and
+        # exit keeps the heartbeat within a single reconcile's duration.
+        slots = asyncio.Semaphore(self.max_concurrency)
+
+        async def reconcile_in_slot(uid: int) -> None:
+            async with slots:
+                hb.beat()
+                await self._reconcile_one(uid)
+                hb.beat()
+
+        async with asyncio.TaskGroup() as tg:
+            for uid in ids:
+                tg.create_task(reconcile_in_slot(uid))
 
     async def _reconcile_one(self, uid: int) -> None:
         t0 = monotonic()

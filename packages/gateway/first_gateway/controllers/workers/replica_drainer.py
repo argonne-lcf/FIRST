@@ -60,6 +60,11 @@ class ReplicaDrainer(Controller):
 
     resource_type = PilotReplica
     wakeup_channels = [Channel.replica_drain]
+    # A multi-node stop holds its slot for minutes (pre-stop deadline, fallback
+    # kill and post-stop verification), almost all of it waiting on the pilot.
+    # Distinct replicas drain independently: the pilot serializes only its own
+    # bookkeeping, and unassign_replica row-locks the shared PilotJob.
+    max_concurrency = 16
 
     def __init__(
         self,

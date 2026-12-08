@@ -359,6 +359,39 @@ async def test_idle_since_cleared_when_replica_running(
     assert job.idle_since is None
 
 
+@pytest.mark.parametrize(
+    ("flagged", "expect_idle"),
+    [({"rep-1", "rep-2"}, True), ({"rep-1"}, False)],
+    ids=["all-draining", "one-still-live"],
+)
+async def test_idle_since_ignores_replicas_flagged_for_deletion(
+    db: async_sessionmaker[AsyncSession], flagged: set[str], expect_idle: bool
+) -> None:
+    """A job is idle once every replica it still runs is draining, even while
+    the pilot keeps reporting those replicas as ready mid-teardown."""
+    async with db.begin() as sess:
+        await _seed_base(sess)
+        await _add_job(sess)
+        for name in ("rep-1", "rep-2"):
+            await _add_replica(sess, name=name, state=ReplicaState.ready.value)
+        await sess.execute(
+            sa.update(PilotReplica)
+            .where(PilotReplica.name.in_(flagged))
+            .values(scheduled_deletion_at=NOW, deletion_reason="Scaled down.")
+        )
+
+    status = _status_json([_replica_info("rep-1"), _replica_info("rep-2")])
+    transport = _make_transport({"GET /status": httpx.Response(200, json=status)})
+    observer = _make_observer(db, transport)
+    await observer.poll()
+
+    async with db() as sess:
+        job = (
+            await sess.scalars(select(PilotJob).where(PilotJob.name == "job-1"))
+        ).one()
+    assert (job.idle_since is not None) is expect_idle
+
+
 async def test_orphan_replica_reaped(
     db: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1418,13 +1451,13 @@ async def test_steady_state_poll_issues_no_replica_or_deployment_writes(
     ]
     assert writes == []
 
-    # One batched replica read each for sync_replicas, mark_vanished and
-    # reap_orphans, plus the selectin load in update_deployments: independent
-    # of replica count.
+    # One batched replica read each for update_job_status (draining names),
+    # sync_replicas, mark_vanished and reap_orphans, plus the selectin load in
+    # update_deployments: independent of replica count.
     replica_reads = [
         s for s in statements if s.startswith("SELECT") and f" {replica_table} " in s
     ]
-    assert len(replica_reads) == 4
+    assert len(replica_reads) == 5
 
     dep = await _get_deployment(db)
     assert dep.state == PilotDeploymentState.healthy.value

@@ -1,5 +1,6 @@
 """Tests for ReplicaDrainer: tearing down replicas flagged for deletion."""
 
+import asyncio
 import itertools
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -745,3 +746,43 @@ async def test_ready_eligible_after_max_wait_despite_inflight(
     assert replica.deleted_at is not None
     # Past the hard cap we don't even consult inflight.
     ctrl.client_state.redis_repo.get_backend_runtime.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+# ── tick: concurrent drains ──────────────────────────────────────────────
+
+
+async def test_tick_stops_replicas_on_distinct_jobs_concurrently(
+    db: async_sessionmaker[AsyncSession],
+) -> None:
+    """Slow multi-node stops overlap instead of queueing behind one another."""
+    async with db.begin() as sess:
+        await _seed_parents(sess)
+        await _insert_deployment(sess)
+        await _insert_job(sess, "job-1")
+        await _insert_job(sess, "job-2")
+        uids = [
+            await _insert_replica(sess, state=ReplicaState.launching),
+            await _insert_replica(
+                sess, state=ReplicaState.launching, pilot_job_name="job-2"
+            ),
+        ]
+
+    in_flight = 0
+    both_in_flight = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        # A serial drainer never has two stops open at once, so this times out.
+        nonlocal in_flight
+        in_flight += 1
+        if in_flight == len(uids):
+            both_in_flight.set()
+        await asyncio.wait_for(both_in_flight.wait(), timeout=5)
+        return httpx.Response(200)
+
+    ctrl = _make_controller(db, handler)
+    await ctrl._tick(MagicMock())
+
+    for uid in uids:
+        replica = await _get_replica(db, uid)
+        assert replica.state == ReplicaState.terminated.value
+        assert replica.deleted_at is not None
