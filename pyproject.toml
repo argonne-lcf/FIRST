@@ -46,6 +46,7 @@ dev = [
     "alcf-ai",
     "pre-commit>=4.5.1",
     "django-stubs[compatible-mypy]",
+    "pytest",
     "types-PyYAML",
     "types-cachetools",
 ]

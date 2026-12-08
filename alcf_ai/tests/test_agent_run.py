@@ -4,11 +4,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import click
 import pytest
 from typer.testing import CliRunner
 
 import alcf_ai.agent as agent_module
 from alcf_ai.cli import cli
+
+
+def _plain_output(output: str) -> str:
+    """Normalize ANSI styling and Rich panel wrapping for CLI diagnostics."""
+    return " ".join(click.unstyle(output).replace("│", " ").split())
 
 
 @pytest.fixture(autouse=True)
@@ -68,8 +74,9 @@ def test_agent_run_claude_profile_rejects_explicit_model(
     )
 
     assert result.exit_code == 2
-    assert "cannot be combined" in result.output
-    assert "--default-model" in result.output
+    output = _plain_output(result.output)
+    assert "cannot be combined" in output
+    assert "--default-model" in output
     assert not calls
 
 
