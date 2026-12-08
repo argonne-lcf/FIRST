@@ -21,6 +21,7 @@ from .types import (
     GpuDiscovery,
     IpAllowlist,
     NodeAdmission,
+    NodeMonitorConfig,
     ReplicaState,
     ResolvedLaunchSpec,
     SSHDiscovery,
@@ -61,6 +62,7 @@ _JOB_ENV_OVERRIDE_FIELDS = frozenset(
         "node_file_env",
         "gpu_discovery",
         "node_admission",
+        "node_monitor",
         "queue",
         "account",
         "num_nodes",
@@ -187,6 +189,17 @@ class PilotResources(BaseModel):
     observed_at: datetime | None = None
 
 
+NODE_MONITOR_FRESH_SEC = 45.0
+
+
+class NodeMonitorStatus(BaseModel):
+    """Current scrape eligibility for one rank of the physical allocation."""
+
+    rank: int = Field(ge=0)
+    hostname: str = Field(min_length=1, max_length=253)
+    observed_at: datetime | None = None
+
+
 class PilotJobStatus(BaseModel):
     """
     Result of /status endpoint from pilot manager control API: polled by gateway
@@ -195,6 +208,12 @@ class PilotJobStatus(BaseModel):
 
     resources: PilotResources
     replicas: list[ReplicaInfo]
+    node_monitors: list[NodeMonitorStatus] | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    node_monitor_incarnation: str | None = Field(
+        None, pattern=r"^[0-9a-f]{32}$", exclude_if=lambda value: value is None
+    )
 
 
 class PilotRuntimeConfig(BaseSettings):
@@ -220,6 +239,7 @@ class PilotRuntimeConfig(BaseSettings):
     node_file_env: str
     gpu_discovery: GpuDiscovery = Field(default_factory=SSHDiscovery)
     node_admission: NodeAdmission = Field(default_factory=NodeAdmission)
+    node_monitor: NodeMonitorConfig | None = None
     # The pilot job's own queue and account, reused for quarantine jobs.
     queue: str
     account: str
@@ -283,9 +303,14 @@ class PilotRuntimeConfig(BaseSettings):
         if not isinstance(config_raw, dict):
             raise ValueError("pilot runtime config must be a YAML mapping")
 
+        source = EnvSettingsSource(cls)
         env_raw = {
             name: value
-            for name, value in EnvSettingsSource(cls)().items()
+            for name, value in source().items()
             if name in _JOB_ENV_OVERRIDE_FIELDS
         }
+        # EnvSettingsSource drops JSON null for optional complex settings.
+        # Do not let an old staged YAML value re-enable a disabled monitor.
+        if source.env_vars.get("pilot_node_monitor") == "null":
+            env_raw["node_monitor"] = None
         return cls.model_validate({**config_raw, **env_raw})

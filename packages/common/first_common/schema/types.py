@@ -317,6 +317,24 @@ GpuDiscovery = Annotated[
 ]
 
 
+class NodeMonitorConfig(BaseModel):
+    """One optional, site-published sampler executable for a pilot allocation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    executable: Path
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("executable")
+    @classmethod
+    def absolute_executable(cls, value: Path) -> Path:
+        if not value.is_absolute() or ".." in value.parts:
+            raise ValueError(
+                "node monitor executable must be an absolute path without traversal"
+            )
+        return value
+
+
 # Scheduler job name of a quarantine job: this prefix, the environment and the
 # host.
 QUARANTINE_JOB_PREFIX = "first_quar_"
@@ -446,6 +464,9 @@ class PilotConfig(BaseModel):
     node_file_env: str
     gpu_discovery: GpuDiscovery = Field(default_factory=SSHDiscovery)
     node_admission: NodeAdmission = Field(default_factory=NodeAdmission)
+    node_monitor: NodeMonitorConfig | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     submit_script_preamble: str
     pilot_path: Path
     job_name_prefix: str = Field("__FIRST_PILOT_", pattern=r"[a-zA-Z0-9_]+")

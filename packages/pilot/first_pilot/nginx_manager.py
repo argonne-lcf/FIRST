@@ -103,6 +103,12 @@ _conf_template_str = """
         }
         map "$role:$request_method:$uri" $authorized {
             default 0;
+            {% if config.node_monitor is not none -%}
+            # Do not let the general control route alias the monitoring API.
+            "~^[^:]+:[^:]+:{{control_path}}node-metrics(?:/|$)" 0;
+            "~^{{roles.metrics.name}}:GET:/node-metrics/[0-9a-f]{32}/(?:0|[1-9][0-9]{0,5})/metrics$" 1;
+            "~^[^:]+:[^:]+:/node-metrics(?:/|$)" 0;
+            {% endif -%}
             "~^{{roles.control.name}}:" 1;
             "~^{{roles.router.name}}:[A-Z]+:/replicas/" 1;
             "~^{{roles.router.name}}:GET:{{control_path}}logs/" 1;
@@ -163,6 +169,22 @@ _conf_template_str = """
                 # Let the controller's 250s stop read deadline expire first.
                 proxy_read_timeout 255s;
             }
+
+            {% if config.node_monitor is not none -%}
+            location ~ "^/node-metrics/[0-9a-f]{32}/(?:0|[1-9][0-9]{0,5})/metrics$" {
+                {% for ip in config.ip_allowlist -%}
+                allow {{ip}};
+                {% endfor -%}
+                allow 127.0.0.1;
+                deny all;
+                proxy_pass http://control_api;
+                proxy_pass_request_body off;
+                proxy_set_header Content-Length "";
+                proxy_connect_timeout 1s;
+                proxy_read_timeout 2s;
+                proxy_next_upstream off;
+            }
+            {% endif %}
 
             # Anything not pinned by an exact-match location below does not exist.
             location / {

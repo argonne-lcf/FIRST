@@ -17,6 +17,7 @@ from first_common.schema.pilot import (
     PilotRuntimeConfig,
     ReplicaStartRequest,
 )
+from first_common.schema.types import NodeMonitorConfig
 from first_pilot.nginx_manager import (
     NginxManager,
     ReplicaUpstream,
@@ -146,6 +147,7 @@ def test_rendered_config_authorizes_by_client_role(manager: NginxManager) -> Non
     ]
     assert '"~^router:GET:/control/logs/" 1;' in policy
     assert "default 0;" in policy
+    assert "/node-metrics/" not in rendered
 
     # The deny sits at server level, ahead of every location.
     server = rendered.split("server {", 1)[1]
@@ -267,10 +269,18 @@ def test_replica_start_request_rejects_unsafe_endpoint(path: str) -> None:
             _replica_request(prometheus_metrics_path=path)
 
 
+@pytest.mark.parametrize("monitor", [False, True])
 @pytest.mark.skipif(shutil.which("nginx") is None, reason="nginx not installed")
-def test_rendered_config_passes_nginx_syntax_check(tmp_path: Path) -> None:
+def test_rendered_config_passes_nginx_syntax_check(
+    tmp_path: Path, monitor: bool
+) -> None:
     # `nginx -t` binds each listen address, so it must be local.
-    manager = NginxManager(_runtime_config(tmp_path), tmp_path / "nginx", [])
+    config = _runtime_config(tmp_path)
+    if monitor:
+        config.node_monitor = NodeMonitorConfig(
+            executable=Path("/unused/sampler"), sha256="0" * 64
+        )
+    manager = NginxManager(config, tmp_path / "nginx", [])
     conf = manager.tmpdir / "check.conf"
     conf.write_text(
         manager.render_config(
@@ -290,6 +300,24 @@ def test_rendered_config_passes_nginx_syntax_check(tmp_path: Path) -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_monitor_route_preserves_pilot_tls_and_ip_policy(tmp_path: Path) -> None:
+    config = _runtime_config(tmp_path)
+    config.node_monitor = NodeMonitorConfig(
+        executable=Path("/unused/sampler"), sha256="0" * 64
+    )
+    rendered = NginxManager(config, tmp_path / "nginx", ["192.0.2.1"]).render_config([])
+    policy = rendered.split('map "$role:$request_method:$uri" $authorized', 1)[1].split(
+        "upstream control_api", 1
+    )[0]
+    assert "^metrics:GET:/node-metrics/" in policy
+    assert policy.index(":/control/node-metrics") < policy.index("^control:")
+    assert policy.index(":/node-metrics(?:/|$)") < policy.index("^control:")
+    route = rendered.split('location ~ "^/node-metrics/', 1)[1].split("deny all;", 1)[0]
+    assert "allow 192.0.2.10/32;" in route
+    assert "ssl_verify_client on;" in rendered
+    assert "proxy_pass http://control_api;" in rendered
 
 
 UNSAFE_REPLICA_NAMES = [

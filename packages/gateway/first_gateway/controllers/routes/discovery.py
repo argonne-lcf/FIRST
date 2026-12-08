@@ -1,9 +1,16 @@
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
+import sqlalchemy as sa
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from ...apiserver.dependencies import AppState
+from first_common.schema.base_scheduler import SchedulerJobState
+from first_common.schema.pilot import NODE_MONITOR_FRESH_SEC
+from first_common.schema.types import HealthCheckResult
+
+from ...apiserver.dependencies import AppState, DbSession, RedisRepo
+from ...database.models import PilotJob
 from ...database.redis.router_config import RouterConfig
 
 router = APIRouter(prefix="/discovery/v1")
@@ -80,3 +87,68 @@ async def prometheus_service_discovery(
                 )
 
     return targets
+
+
+@router.get(
+    "/prometheus/pilot-nodes",
+    response_model=list[PrometheusTarget],
+    include_in_schema=False,
+)
+async def prometheus_pilot_node_discovery(
+    sess: DbSession,
+    repo: RedisRepo,
+    pilot_cluster: str,
+) -> list[PrometheusTarget]:
+    """List fresh node monitors on live pilots, irrespective of replica state."""
+    jobs = list(
+        await sess.scalars(
+            sa.select(PilotJob)
+            .where(
+                PilotJob.cluster_name == pilot_cluster,
+                PilotJob.scheduler_state == SchedulerJobState.running.value,
+                PilotJob.manager_health == HealthCheckResult.healthy.value,
+                PilotJob.manager_url.is_not(None),
+                PilotJob.scheduled_deletion_at.is_(None),
+                PilotJob.deleted_at.is_(None),
+            )
+            .order_by(PilotJob.uid)
+        )
+    )
+    snapshots = await repo.get_pilot_node_targets([job.uid for job in jobs])
+    now = datetime.now(timezone.utc)
+    oldest = now - timedelta(seconds=NODE_MONITOR_FRESH_SEC)
+    latest = now + timedelta(seconds=5)  # Do not accept an indefinitely future sample.
+    by_host: dict[str, PrometheusTarget | None] = {}
+    for job, snapshot in zip(jobs, snapshots, strict=True):
+        if snapshot is None or not job.manager_url:
+            continue
+        url = urlsplit(job.manager_url)
+        if url.scheme != "https" or not url.hostname or url.username is not None:
+            continue
+        for node in sorted(snapshot.nodes, key=lambda candidate: candidate.rank):
+            stamp = node.observed_at
+            if (
+                stamp is None
+                or stamp.utcoffset() is None
+                or not oldest < stamp <= latest
+            ):
+                continue
+            host = node.hostname
+            if host in by_host:
+                # A physical host cannot be attributed to either pilot when
+                # their fresh claims conflict. Suppress all such targets.
+                by_host[host] = None
+                continue
+            by_host[host] = PrometheusTarget(
+                targets=[url.netloc],
+                labels={
+                    "__scheme__": "https",
+                    "__metrics_path__": f"/node-metrics/{snapshot.incarnation}/{node.rank}/metrics",
+                    "exporter_type": "node",
+                    "cluster": pilot_cluster,
+                    "pilot_job": job.name,
+                    "node": host,
+                    "instance": f"{pilot_cluster}/{job.uid}/{snapshot.incarnation}/{host}",
+                },
+            )
+    return [target for target in by_host.values() if target is not None]

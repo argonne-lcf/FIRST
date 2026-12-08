@@ -110,6 +110,11 @@ class Keys:
         return f"pilot_job:{uid}:resources"
 
     @staticmethod
+    def pilot_node_targets(uid: int) -> str:
+        """Short-lived node monitor discovery receipt for one pilot."""
+        return f"pilot_job:{uid}:node_targets"
+
+    @staticmethod
     def autoscaler_model(model: str) -> str:
         """JSON blob of AutoscalerModelRuntime (EWMA, reject window, scaledown candidates)."""
         return f"rt:model:{model}:autoscaler"

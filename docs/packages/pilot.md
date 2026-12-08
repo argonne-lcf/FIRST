@@ -80,10 +80,11 @@ See the [Certificate Manager](certmanager.md) runbook for issuing and renewal.
 
 Boots a private `nginx` master from a rendered config in a per-job tmpdir,
 exposes `external_port` over TLS, and `SIGHUP`-reloads when the set of
-replicas changes. Two location classes:
+replicas changes. The main location classes are:
 
-* `/control` → control plane API (`127.0.0.1:external_port + 1`)
-* `/replicas/{name}/` → that replica's local port (`external_port + 2 + i`)
+* `/control/` → private control API Unix socket
+* `/replicas/{name}/` → that replica's private Unix socket
+* `/node-metrics/<incarnation>/<rank>/metrics` → cached node metrics (only when configured)
 
 NGINX is also what enforces the IP allowlist, the mTLS client-cert
 requirement (`ssl_verify_client on`), and per-role authorization. A `map` on
@@ -93,15 +94,32 @@ requirement (`ssl_verify_client on`), and per-role authorization. A `map` on
 
 | Client CN | Role | Permitted |
 |---|---|---|
-| `first-control` | control | All paths |
+| `first-control` | control | Control and replica paths; not the node-metrics namespace |
 | `first-router` | router | `/replicas/…`; `GET /control/logs/…` |
-| `first-metrics` | metrics | `GET /replicas/…/metrics` only |
+| `first-metrics` | metrics | `GET /replicas/…/metrics` and configured `GET /node-metrics/…/metrics` |
 | anything else | none | Nothing (403) |
 
 Matching uses the normalized `$uri`. The metrics role can only scrape a path
 ending in `/metrics`, so `PilotDeploymentSpec` rejects any other
 `prometheus_metrics_path`. See the
 [F-01 response](../security/control-plane-mtls-response.md) for rationale.
+
+### Optional node monitoring
+
+An absent `pilot_system.node_monitor` leaves monitoring off. A configured
+absolute executable and SHA-256 start one sampler per allocated physical node
+after admission and normal pilot readiness. Single-node pilots execute it
+locally; multinode monitoring uses the existing job-local PALS path where
+available. `--stream` emits bounded `FIRST_NODE_METRICS_V1` frames; the
+pilot serves its in-memory cache and never launches a collector on a scrape.
+Start failure and stale data don't gate model traffic.
+
+The controller's private `/discovery/v1/prometheus/pilot-nodes` endpoint
+includes fresh nodes on healthy idle or serving pilots. The incarnation in each
+path prevents stale targets from scraping a replacement allocation on the same
+address. Mount an environment-specific scrape file under
+`/etc/prometheus/scrape.d/` if needed; the default directory is empty. Node
+targets are separate from model `/metrics` discovery.
 
 ### Replica manager — `replica_manager.py`
 

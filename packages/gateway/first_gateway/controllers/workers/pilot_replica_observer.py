@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from first_common.schema.pilot import PilotJobStatus, ReplicaInfo
+from first_common.schema.pilot import NodeMonitorStatus, PilotJobStatus, ReplicaInfo
 from first_common.schema.resources.runtime import PilotJobRuntime
 from first_common.schema.types import (
     HealthCheckResult,
@@ -18,6 +18,7 @@ from first_common.schema.types import (
 
 from ...database.models import Cluster, PilotDeployment, PilotJob, PilotReplica
 from ...database.redis.pubsub import Channel
+from ...database.redis.repo import PilotNodeTargets
 from ...services.pilot_control import PilotControlClient
 from ...settings import ClientState
 from ..wakeup import WakeupDispatcher
@@ -335,6 +336,42 @@ class PilotReplicaObserver(Worker):
         await self.client_state.redis_repo.set_pilot_job_runtime(
             job.uid, PilotJobRuntime(resources=status.resources)
         )
+        if (
+            status.node_monitor_incarnation is not None
+            and status.node_monitors is not None
+        ):
+            # Missing/stale collectors are omitted. Accept only ranks and host
+            # identities from this status's allocation, with one target per host.
+            hosts = [
+                h.hostname.lower().split(".", 1)[0] for h in status.resources.hosts
+            ]
+            targets: list[NodeMonitorStatus] = []
+            seen: set[str] = set()
+            for monitor in status.node_monitors:
+                node = monitor.hostname.lower().split(".", 1)[0]
+                if (
+                    monitor.observed_at is not None
+                    and node
+                    and 0 <= monitor.rank < len(hosts)
+                    and hosts[monitor.rank] == node
+                    and node not in seen
+                ):
+                    targets.append(monitor.model_copy(update={"hostname": node}))
+                    seen.add(node)
+            try:
+                await self.client_state.redis_repo.set_pilot_node_targets(
+                    job.uid,
+                    PilotNodeTargets(
+                        incarnation=status.node_monitor_incarnation, nodes=targets
+                    ),
+                )
+            except Exception:
+                # Optional monitoring must not break ordinary replica observation.
+                logger.warning(
+                    "Could not update node targets for pilot %s",
+                    job.name,
+                    exc_info=True,
+                )
 
         # If a job only has draining replicas, consider it idle so qdel can
         # free up nodes after the idle limit.

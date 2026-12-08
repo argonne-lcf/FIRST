@@ -24,6 +24,14 @@ _PALS_LABEL = re.compile(r"^(?P<host>\S+)\s+(?P<rank>\d+):\s?(?P<row>.*)$")
 logger = logging.getLogger(__name__)
 
 
+def parse_pals_line(line: str) -> tuple[str, int, str] | None:
+    """Split one labeled PALS output line without trusting its host identity."""
+    match = _PALS_LABEL.fullmatch(line)
+    if match is None:
+        return None
+    return match.group("host"), int(match.group("rank")), match.group("row")
+
+
 def resolve_interface_ips(interfaces: list[str]) -> list[str]:
     """IPv4 addresses of available configured interfaces, in configured order.
 
@@ -143,10 +151,15 @@ def _run(command: list[str], timeout_sec: float) -> str:
     return result.stdout
 
 
-def _run_pals(
-    command: list[str], hostnames: list[str], launcher_path: Path, timeout_sec: float
-) -> dict[str, str]:
-    """Launch one labeled rank per host and split the output by rank."""
+def _pals_command(
+    command: list[str],
+    *,
+    num_hosts: int,
+    launcher_path: Path,
+    timeout: int,
+    abort_on_failure: bool,
+) -> list[str]:
+    """Build one labeled rank per host using the allocation's PALS routing."""
     pals = _require_executable(launcher_path, label="PALS launcher")
     # PALS does not reliably search PATH for the launched application. Resolve
     # it on the allocation head and give every rank a canonical absolute path.
@@ -154,27 +167,63 @@ def _run_pals(
     if executable is None:
         raise RuntimeError(f"required {command[0]} is unavailable on the pilot PATH")
 
+    return [
+        pals,
+        "--pmi=pmix",
+        "--genvnone",
+        "--no-transfer",
+        "--line-buffer",
+        "--label",
+        "--abort-on-failure" if abort_on_failure else "--no-abort-on-failure",
+        "--timeout",
+        str(timeout),
+        "-n",
+        str(num_hosts),
+        "--ppn",
+        "1",
+        "--cpu-bind=none",
+        str(Path(executable).resolve()),
+        *command[1:],
+    ]
+
+
+def node_monitor_command(
+    executable: Path, hostnames: list[str], discovery: GpuDiscovery
+) -> tuple[list[str], bool]:
+    """Return a resident sampler command and whether its output has PALS labels."""
+    command = [str(executable), "--stream"]
+    if len(hostnames) == 1 and host_matches(socket.gethostname(), hostnames[0]):
+        return command, False
+    if isinstance(discovery, SSHDiscovery):
+        raise RuntimeError("multi-node monitoring requires a supported host launcher")
+    return (
+        _pals_command(
+            command,
+            num_hosts=len(hostnames),
+            launcher_path=discovery.launcher_path,
+            # Samplers follow the allocation lifetime. The pilot owns local
+            # launcher shutdown; peers continue if one rank fails.
+            timeout=0,
+            abort_on_failure=False,
+        ),
+        True,
+    )
+
+
+def _run_pals(
+    command: list[str], hostnames: list[str], launcher_path: Path, timeout_sec: float
+) -> dict[str, str]:
+    """Launch one labeled rank per host and split the output by rank."""
     stdout = _run(
-        [
-            pals,
-            "--pmi=pmix",
-            "--genvnone",
-            "--no-transfer",
-            "--line-buffer",
-            "--label",
-            "--abort-on-failure",
-            "--timeout",
+        _pals_command(
+            command,
+            num_hosts=len(hostnames),
+            launcher_path=launcher_path,
             # Leave time for the launcher to report and exit before our outer
             # subprocess deadline expires.
-            str(max(1, int(timeout_sec) - 5)),
-            "-n",
-            str(len(hostnames)),
-            "--ppn",
-            "1",
-            "--cpu-bind=none",
-            str(Path(executable).resolve()),
-            *command[1:],
-        ],
+            timeout=max(1, int(timeout_sec) - 5),
+            abort_on_failure=True,
+        ),
         timeout_sec,
     )
 
@@ -182,19 +231,18 @@ def _run_pals(
     for line in stdout.splitlines():
         if not line.strip():
             continue
-        match = _PALS_LABEL.fullmatch(line)
-        if match is None:
+        labelled = parse_pals_line(line)
+        if labelled is None:
             raise RuntimeError(f"PALS returned an unlabeled row: {line!r}")
-        rank = int(match.group("rank"))
+        host, rank, row = labelled
         if rank >= len(hostnames):
             raise RuntimeError(f"PALS returned unexpected rank {rank}")
         # Rank order must equal scheduler host order: replica launches rely on it.
-        if not host_matches(match.group("host"), hostnames[rank]):
+        if not host_matches(host, hostnames[rank]):
             raise RuntimeError(
-                f"PALS rank {rank} reported host {match.group('host')!r}; "
-                f"expected {hostnames[rank]!r}"
+                f"PALS rank {rank} reported host {host!r}; expected {hostnames[rank]!r}"
             )
-        rows[hostnames[rank]].append(match.group("row"))
+        rows[hostnames[rank]].append(row)
     return {host: "\n".join(lines) for host, lines in rows.items()}
 
 

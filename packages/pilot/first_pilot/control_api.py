@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 from typing import Annotated, AsyncGenerator, cast
 
 import uvicorn
-from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 
 from first_common.errors import FirstError, ReplicaStartError
 from first_common.schema.pilot import (
@@ -27,6 +27,7 @@ from .nginx_manager import (
     check_server_cert_expiry,
     check_server_cert_name,
 )
+from .node_monitor import NodeMonitor
 from .replica_manager import ReplicaManager
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,15 @@ class _PilotManager:
         interface_ips = resolve_interface_ips(config.network_interfaces)
         self.nginx = NginxManager(self.config, nginx_tmpdir, interface_ips)
         self.replica_manager = ReplicaManager(self.config)
+        self.node_monitor = (
+            NodeMonitor(
+                config.node_monitor,
+                self.replica_manager.node_hostnames,
+                config.gpu_discovery,
+            )
+            if config.node_monitor is not None
+            else None
+        )
         # Serializes snapshot + reload so a concurrent start/stop cannot apply
         # an older replica set after a newer one.
         self._nginx_lock = threading.Lock()
@@ -58,8 +68,12 @@ class _PilotManager:
         self.replica_manager.start_inventory_refresh()
         readyfile.write_text(self._endpoint.model_dump_json())
         logger.info("readyfile written: %s", readyfile)
+        if self.node_monitor is not None:
+            self.node_monitor.start()
 
     def stop(self) -> None:
+        if self.node_monitor is not None:
+            self.node_monitor.stop()
         self.nginx.stop()
         self.replica_manager.stop_all()
 
@@ -125,6 +139,10 @@ class _PilotManager:
         return PilotJobStatus(
             resources=self.replica_manager.get_resources(),
             replicas=replica_statuses,
+            node_monitors=self.node_monitor.status() if self.node_monitor else None,
+            node_monitor_incarnation=self.node_monitor.incarnation
+            if self.node_monitor
+            else None,
         )
 
     def get_replica_logs(self, replica_name: str) -> str:
@@ -187,6 +205,21 @@ def stop_replica(replica_name: str, request: Request, manager: PilotManager) -> 
 @app.get("/status", response_model=PilotJobStatus)
 def get_status(manager: PilotManager) -> PilotJobStatus:
     return manager.get_status()
+
+
+@app.get("/node-metrics/{incarnation}/{rank}/metrics", response_model=None)
+def get_node_metrics(incarnation: str, rank: int, manager: PilotManager) -> Response:
+    monitor = manager.node_monitor
+    if (
+        monitor is None
+        or incarnation != monitor.incarnation
+        or not 0 <= rank < len(monitor.hosts)
+    ):
+        raise HTTPException(status_code=404)
+    metrics = monitor.metrics(rank)
+    if metrics is None:
+        raise HTTPException(status_code=503, detail="Node metrics are not fresh")
+    return Response(metrics, media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
 @app.get("/logs/{replica_name:path}")

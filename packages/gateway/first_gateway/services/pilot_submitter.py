@@ -57,6 +57,9 @@ class PilotSubmitter:
             "PILOT_NODE_ADMISSION": json.dumps(
                 pc.node_admission.model_dump(mode="json"), separators=(",", ":")
             ),
+            "PILOT_NODE_MONITOR": pc.node_monitor.model_dump_json()
+            if pc.node_monitor is not None
+            else "null",
             "PILOT_QUEUE": pc.queue,
             "PILOT_ACCOUNT": pc.account,
             "PILOT_NUM_NODES": str(pilot_job.num_nodes),

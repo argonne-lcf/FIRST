@@ -1203,6 +1203,22 @@ export type NodeAdmission = {
 };
 
 /**
+ * NodeMonitorConfig
+ *
+ * One optional, site-published sampler executable for a pilot allocation.
+ */
+export type NodeMonitorConfig = {
+  /**
+   * Executable
+   */
+  executable: string;
+  /**
+   * Sha256
+   */
+  sha256: string;
+};
+
+/**
  * OverloadPolicy
  *
  * Retry-After parameters for overloaded models.
@@ -1331,6 +1347,7 @@ export type PilotConfig = {
         method: "pals";
       } & PalsDiscovery);
   node_admission?: NodeAdmission;
+  node_monitor?: NodeMonitorConfig | null;
   /**
    * Submit Script Preamble
    */

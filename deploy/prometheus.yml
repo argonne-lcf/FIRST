@@ -1,6 +1,10 @@
 global:
   scrape_interval: 15s
 
+# Optional operator-selected site jobs; the default directory has no fragments.
+scrape_config_files:
+  - /etc/prometheus/scrape.d/*.yml
+
 scrape_configs:
   - job_name: controller-manager
     static_configs:
