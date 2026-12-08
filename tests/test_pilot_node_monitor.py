@@ -11,6 +11,7 @@ from typing import cast
 
 import httpx
 import pytest
+from prometheus_client.parser import text_string_to_metric_families
 from pydantic import ValidationError
 
 from first_common.schema.pilot import PilotJobStatus, PilotResources, PilotRuntimeConfig
@@ -21,9 +22,16 @@ from first_pilot.host_commands import host_identity, node_monitor_command
 from first_pilot.node_monitor import NodeMonitor
 
 
-def _frame(host: str, seq: int = 1, metrics: str = "test_metric 1\n") -> str:
-    return "FIRST_NODE_METRICS_V1 " + json.dumps(
-        {"host": host, "seq": seq, "metrics": metrics}
+def _frame(
+    host: str,
+    seq: int = 1,
+    metrics: str = "test_metric 1\n",
+    *,
+    part: int = 0,
+    final: bool = True,
+) -> str:
+    return "FIRST_NODE_METRICS_V2 " + json.dumps(
+        {"host": host, "seq": seq, "part": part, "final": final, "metrics": metrics}
     )
 
 
@@ -200,16 +208,114 @@ def test_partial_pals_start_keeps_valid_rank_and_rejects_misdirected_frames(
 
 
 @pytest.mark.parametrize(
-    "sample",
+    "fields",
     [
-        b'FIRST_NODE_METRICS_V1 {"host":"node","seq":1,"seq":2,"metrics":"a 1\\n"}',
-        b'FIRST_NODE_METRICS_V1 {"host":"node","seq":true,"metrics":"a 1\\n"}',
-        b'FIRST_NODE_METRICS_V1 {"host":"node","seq":1,"metrics":"\\ud800\\n"}',
-        b'FIRST_NODE_METRICS_V1 {"host":"node","seq":1,"metrics":"a 1\\n","url":"x"}',
+        b'"seq":1,"seq":2,"part":0,"final":true,"metrics":"a 1\\n"',
+        b'"seq":true,"part":0,"final":true,"metrics":"a 1\\n"',
+        b'"seq":1,"part":true,"final":false,"metrics":"a 1\\n"',
+        b'"seq":1,"part":128,"final":false,"metrics":"a 1\\n"',
+        b'"seq":1,"part":0,"final":1,"metrics":"a 1\\n"',
+        b'"seq":1,"part":0,"final":true,"metrics":"\\ud800\\n"',
+        b'"seq":1,"part":0,"final":true,"metrics":"a 1\\n","url":"x"',
     ],
 )
-def test_stream_rejects_malformed_frames(sample: bytes) -> None:
-    assert node_monitor._parse_sample(sample, ("node",), labelled=False) is None
+def test_stream_rejects_malformed_frames(fields: bytes) -> None:
+    frame = b'FIRST_NODE_METRICS_V2 {"host":"node",' + fields + b"}"
+    assert node_monitor._parse_chunk(frame, ("node",), labelled=False) is None
+
+
+def test_pals_long_record_regression_and_atomic_reassembly(tmp_path: Path) -> None:
+    config = _executable(tmp_path / "sampler", "exit 0\n")
+    monitor = NodeMonitor(config, ["node.site", "peer.site"], SSHDiscovery())
+    label = "node.site 0: "
+    chunks = [
+        "".join(f'test_metric{{index="{i}"}} 1\n' for i in range(start, start + 12))
+        for start in range(0, 240, 12)
+    ]
+    expected = "".join(chunks)
+    # Dev PALS injected an extra FQDN/rank tag mid-record, inside the JSON
+    # string. The JSON still parsed, but its metric exposition was corrupted.
+    old = "FIRST_NODE_METRICS_V1 " + json.dumps(
+        {"host": "node", "seq": 1, "metrics": expected}
+    )
+    split = old.index("} 1", 4090) + 2
+    corrupted = old[:split] + label + old[split:]
+    old_body = json.loads(corrupted.split(" ", 1)[1])["metrics"]
+    assert label in old_body
+    with pytest.raises(ValueError):
+        list(text_string_to_metric_families(old_body))
+    monitor._accept((label + corrupted).encode(), labelled=True)
+    assert monitor.metrics(0) is None
+
+    for part, chunk in enumerate(chunks):
+        final = part == len(chunks) - 1
+        frame = label + _frame("node", 2, chunk, part=part, final=final)
+        monitor._accept(frame.encode(), labelled=True)
+        if part == 0:
+            monitor._accept(("peer.site 1: " + _frame("peer")).encode(), labelled=True)
+        if not final:
+            assert monitor.metrics(0) is None
+    actual = monitor.metrics(0)
+    assert actual == expected
+    families = list(text_string_to_metric_families(actual))
+    assert sum(len(family.samples) for family in families) == 240
+    assert monitor.metrics(1) == "test_metric 1\n"
+
+
+def test_invalid_sequence_cannot_refresh_sample_or_mix_parts(tmp_path: Path) -> None:
+    monitor = NodeMonitor(
+        _executable(tmp_path / "sampler", "exit 0\n"), ["node"], SSHDiscovery()
+    )
+
+    def accept(seq: int, part: int, final: bool) -> None:
+        monitor._accept(
+            _frame(
+                "node", seq, f"test_metric {seq}\n", part=part, final=final
+            ).encode(),
+            labelled=False,
+        )
+
+    accept(1, 0, True)
+    seen = monitor.status()[0].observed_at
+    accept(2, 0, False)
+    accept(2, 2, True)  # Gap invalidates seq 2.
+    accept(2, 1, True)
+    accept(3, 1, True)  # Start out of order; cannot reopen seq 3.
+    accept(3, 0, True)
+    accept(4, 0, False)
+    accept(4, 0, False)  # Duplicate invalidates seq 4.
+    accept(4, 1, True)
+    accept(5, 0, False)  # An abandoned sample does not affect seq 6.
+    assert monitor.metrics(0) == "test_metric 1\n"
+    assert monitor.status()[0].observed_at == seen
+    accept(6, 0, False)
+    accept(5, 1, True)
+    accept(6, 1, True)
+    assert monitor.metrics(0) == "test_metric 6\ntest_metric 6\n"
+    accept(6, 0, True)
+    assert monitor.metrics(0) == "test_metric 6\ntest_metric 6\n"
+
+
+def test_record_and_total_sample_caps(tmp_path: Path) -> None:
+    monitor = NodeMonitor(
+        _executable(tmp_path / "sampler", "exit 0\n"), ["node"], SSHDiscovery()
+    )
+    # JSON-escaped size, not just decoded bytes, limits each record.
+    too_many_escapes = _frame("node", metrics='"' * 256 + "\n")
+    assert (
+        node_monitor._parse_chunk(too_many_escapes.encode(), ("node",), labelled=False)
+        is None
+    )
+    for part in range(33):
+        # 32 x 512 decoded bytes fit; the final chunk goes over the sample cap.
+        metrics = "x" * 512 if part < 32 else "test_metric 1\n"
+        monitor._accept(
+            _frame("node", metrics=metrics, part=part, final=part == 32).encode(),
+            labelled=False,
+        )
+    assert monitor.metrics(0) is None
+    monitor._accept(_frame("node", 2).encode(), labelled=False)
+    assert monitor.metrics(0) == "test_metric 1\n"
 
 
 async def test_cached_route_and_incarnation(

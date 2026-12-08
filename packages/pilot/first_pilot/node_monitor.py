@@ -26,18 +26,39 @@ from .host_commands import (
 
 logger = logging.getLogger(__name__)
 
-_PREFIX = "FIRST_NODE_METRICS_V1 "
-_FRAME_LIMIT = 16 * 1024
+_PREFIX = "FIRST_NODE_METRICS_V2 "
+# PALS can inject continuation labels into long stdout records, even with
+# line buffering. The escaped text and fixed-size envelope fit in one record.
+_CHUNK_LIMIT = 512
+_RECORD_LIMIT = _CHUNK_LIMIT + 256
+_SAMPLE_LIMIT = 16 * 1024
+_PART_LIMIT = 128
 _LABEL_LIMIT = 512
 _EXECUTABLE_LIMIT = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
 class _Sample:
-    seq: int
     metrics: str
     received: float
     observed_at: datetime
+
+
+@dataclass(frozen=True)
+class _Chunk:
+    rank: int
+    seq: int
+    part: int
+    final: bool
+    metrics: str
+    size: int
+
+
+@dataclass
+class _Partial:
+    started: float
+    parts: list[str]
+    size: int = 0
 
 
 def _verify_executable(config: NodeMonitorConfig) -> None:
@@ -83,9 +104,9 @@ def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _parse_sample(
+def _parse_chunk(
     raw: bytes, hosts: tuple[str, ...], *, labelled: bool
-) -> tuple[int, int, str] | None:
+) -> _Chunk | None:
     try:
         line = raw.decode("utf-8")
         rank = 0
@@ -96,29 +117,45 @@ def _parse_sample(
             host, rank, line = tag
             if not 0 <= rank < len(hosts) or not host_matches(host, hosts[rank]):
                 return None
-        if not line.startswith(_PREFIX) or len(line.encode()) + 1 > _FRAME_LIMIT:
+        if not line.startswith(_PREFIX) or len(line.encode()) + 1 > _RECORD_LIMIT:
             return None
         obj = json.loads(line[len(_PREFIX) :], object_pairs_hook=_no_duplicate_keys)
-        if not isinstance(obj, dict) or set(obj) != {"host", "seq", "metrics"}:
+        if not isinstance(obj, dict) or set(obj) != {
+            "host",
+            "seq",
+            "part",
+            "final",
+            "metrics",
+        }:
             return None
-        host, seq, metrics = obj["host"], obj["seq"], obj["metrics"]
+        host, seq = obj["host"], obj["seq"]
+        part, final, metrics = obj["part"], obj["final"], obj["metrics"]
         if (
             not isinstance(host, str)
             or host != host_identity(hosts[rank])
             or type(seq) is not int
             or not 0 < seq < 2**63
+            or type(part) is not int
+            or not 0 <= part < _PART_LIMIT
+            or type(final) is not bool
             or not isinstance(metrics, str)
-            or not metrics.endswith("\n")
+            or not metrics
+            or (final and not metrics.endswith("\n"))
             or "\0" in metrics
             or "\r" in metrics
         ):
             return None
         # JSON escapes can otherwise produce a lone surrogate despite valid UTF-8
         # transport. Verify it is safe to return as a Prometheus response body.
-        metrics.encode("utf-8")
+        size = len(metrics.encode("utf-8"))
+        if (
+            len(json.dumps(metrics, ensure_ascii=False).encode("utf-8")) - 2
+            > _CHUNK_LIMIT
+        ):
+            return None
     except (ValueError, RecursionError):
         return None
-    return rank, seq, metrics
+    return _Chunk(rank, seq, part, final, metrics, size)
 
 
 def _launcher_environment(labelled: bool) -> dict[str, str]:
@@ -149,6 +186,10 @@ class NodeMonitor:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._samples: dict[int, _Sample] = {}
+        # Only the stream reader touches these. Keep at most one incomplete
+        # sample per rank and never restart a rejected or published sequence.
+        self._seen_seq: dict[int, int] = {}
+        self._partial: dict[int, _Partial] = {}
         self._warned: set[str] = set()
 
     def start(self) -> None:
@@ -207,6 +248,7 @@ class NodeMonitor:
         except (OSError, RuntimeError, ValueError):
             self._warn("sampler could not start or stream could not be read")
         finally:
+            self._partial.clear()
             with self._lock:
                 self._samples.clear()
             if child is not None:
@@ -232,7 +274,7 @@ class NodeMonitor:
         self._warn("owned sampler launcher did not exit within its stop budget")
 
     def _read(self, fd: int, *, labelled: bool) -> None:
-        budget = _FRAME_LIMIT + (_LABEL_LIMIT if labelled else 0)
+        budget = _RECORD_LIMIT + (_LABEL_LIMIT if labelled else 0)
         next_health_check = time.monotonic() + NODE_MONITOR_FRESH_SEC
         pending = bytearray()
         discarding = False
@@ -264,16 +306,38 @@ class NodeMonitor:
                 discarding = False
 
     def _accept(self, raw: bytes, *, labelled: bool) -> None:
-        decoded = _parse_sample(raw, self.hosts, labelled=labelled)
-        if decoded is None:
+        chunk = _parse_chunk(raw, self.hosts, labelled=labelled)
+        if chunk is None:
             self._warn("discarded an invalid sampler frame")
             return
-        rank, seq, metrics = decoded
-        sample = _Sample(seq, metrics, time.monotonic(), datetime.now(timezone.utc))
+        rank, seq = chunk.rank, chunk.seq
+        now = time.monotonic()
+        seen = self._seen_seq.get(rank, 0)
+        if seq < seen:
+            return
+        if seq > seen:
+            self._seen_seq[rank] = seq
+            self._partial.pop(rank, None)
+            if chunk.part == 0:
+                self._partial[rank] = _Partial(now, [])
+        partial = self._partial.get(rank)
+        if (
+            partial is None
+            or chunk.part != len(partial.parts)
+            or partial.size + chunk.size > _SAMPLE_LIMIT
+            or now - partial.started >= NODE_MONITOR_FRESH_SEC
+        ):
+            self._partial.pop(rank, None)
+            self._warn("discarded a broken sampler sequence")
+            return
+        partial.parts.append(chunk.metrics)
+        partial.size += chunk.size
+        if not chunk.final:
+            return
+        del self._partial[rank]
+        sample = _Sample("".join(partial.parts), now, datetime.now(timezone.utc))
         with self._lock:
-            current = self._samples.get(rank)
-            if current is None or current.seq < seq:
-                self._samples[rank] = sample
+            self._samples[rank] = sample
 
     def _fresh_sample(self, rank: int, now: float) -> _Sample | None:
         sample = self._samples.get(rank)

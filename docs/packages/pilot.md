@@ -110,8 +110,12 @@ An absent `pilot_system.node_monitor` leaves monitoring off. A configured
 absolute executable and SHA-256 start one sampler per allocated physical node
 after admission and normal pilot readiness. Single-node pilots execute it
 locally; multinode monitoring uses the existing job-local PALS path where
-available. `--stream` emits bounded `FIRST_NODE_METRICS_V1` frames; the
-pilot serves its in-memory cache and never launches a collector on a scrape.
+available. `--stream` emits short, newline-delimited
+`FIRST_NODE_METRICS_V2` records with a canonical host, sequence number,
+zero-based part number, final flag, and metrics text. Short records avoid
+PALS adding continuation labels inside long samples. The pilot publishes only
+complete sequences (at most 128 parts and 16 KiB of decoded metrics text)
+and serves the in-memory cache without launching a collector on a scrape.
 Start failure and stale data don't gate model traffic.
 
 The controller's private `/discovery/v1/prometheus/pilot-nodes` endpoint

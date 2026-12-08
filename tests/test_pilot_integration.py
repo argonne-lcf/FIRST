@@ -478,8 +478,12 @@ async def test_idle_pilot_exposes_fresh_node_sample(
         f"#!{sys.executable}\n"
         "import json, signal, socket\n"
         "host = socket.gethostname().split('.', 1)[0].lower()\n"
-        "print('FIRST_NODE_METRICS_V1 ' + json.dumps("
-        "{'host': host, 'seq': 1, 'metrics': 'test_node_counter 3\\n'}), flush=True)\n"
+        "print('FIRST_NODE_METRICS_V2 ' + json.dumps("
+        "{'host': host, 'seq': 1, 'part': 0, 'final': False,"
+        " 'metrics': 'test_node_counter '}), flush=True)\n"
+        "print('FIRST_NODE_METRICS_V2 ' + json.dumps("
+        "{'host': host, 'seq': 1, 'part': 1, 'final': True,"
+        " 'metrics': '3\\n'}), flush=True)\n"
         "signal.pause()\n"
     )
     sampler.chmod(0o700)
