@@ -991,6 +991,12 @@ def edit_claude(
         logger.info(f"Load it with `alcf-ai agent run claude --profile {profile}`")
 
 
+def _is_default_parameter(ctx: typer.Context, name: str) -> bool:
+    """Compare across Typer's vendored and Click's external ParameterSource enums."""
+    source = ctx.get_parameter_source(name)
+    return source is None or source.name == ParameterSource.DEFAULT.name
+
+
 @cli.command(
     context_settings={
         "allow_extra_args": True,
@@ -1037,10 +1043,7 @@ def run(
                 "Profiles are only supported for Claude and Codex",
                 param_hint="--profile",
             )
-        if any(
-            ctx.get_parameter_source(name) != ParameterSource.DEFAULT
-            for name in ("model", "cluster")
-        ):
+        if any(not _is_default_parameter(ctx, name) for name in ("model", "cluster")):
             raise typer.BadParameter(
                 "--profile cannot be combined with --default-model or "
                 "--default-cluster; configure the profile to change its model",
@@ -1182,12 +1185,17 @@ def configure(
                 "--no-profile is only supported for Claude and Codex",
                 param_hint="--no-profile",
             )
-        if ctx.get_parameter_source("profile") != ParameterSource.DEFAULT:
+        if not _is_default_parameter(ctx, "profile"):
             raise typer.BadParameter(
                 "--no-profile cannot be combined with --profile",
                 param_hint="--no-profile",
             )
 
+    if agent not in ("claude", "codex") and not _is_default_parameter(ctx, "profile"):
+        raise typer.BadParameter(
+            "Profiles are only supported for Claude and Codex",
+            param_hint="--profile",
+        )
     profile_name = None if no_profile else profile
     model = model or default_model_name()
 
