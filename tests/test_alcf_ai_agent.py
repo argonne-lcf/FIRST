@@ -17,6 +17,7 @@ from alcf_ai import InferenceClient
 from alcf_ai.agent import (
     _AUTO_APPROVE_OVERWRITES,
     AGENT_ENDPOINTS,
+    CONFIGURATORS,
     AgentModel,
     ConfigLoadError,
     ModelCapabilities,
@@ -392,6 +393,29 @@ def test_agent_configure_cli(
         "openai/gpt-oss-120b"
     ]
     assert config["plugin"] == [["alcf-ai-opencode-plugin", {"tokenHelper": HELPER}]]
+
+
+@pytest.mark.parametrize("agent", ["opencode", "pi"])
+def test_agent_configure_rejects_profile_for_agents_without_profiles(
+    home: Path,
+    sdk_client: InferenceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    path = home / f"{agent}.json"
+    monkeypatch.setitem(CONFIGURATORS, agent, lambda *_, **__: path)
+    runner = CliRunner()
+
+    result = runner.invoke(cli, ["agent", "configure", agent, "--profile", "custom"])
+
+    assert result.exit_code == 2
+    assert "Profiles are only supported for Claude and Codex" in _plain_output(
+        result.output
+    )
+
+    result = runner.invoke(cli, ["agent", "configure", agent], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
 
 
 def test_configure_opencode_v2_schema(home: Path, models: list[AgentModel]) -> None:
