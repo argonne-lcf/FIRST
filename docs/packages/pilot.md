@@ -106,22 +106,31 @@ ending in `/metrics`, so `PilotDeploymentSpec` rejects any other
 
 ### Optional node monitoring
 
-An absent `pilot_system.node_monitor` leaves monitoring off. A configured
-absolute executable and SHA-256 start one sampler per allocated physical node
-after admission and normal pilot readiness. Single-node pilots execute it
-locally; multinode monitoring uses the existing job-local PALS path where
-available. `--stream` emits short, newline-delimited
-`FIRST_NODE_METRICS_V2` records with a canonical host, sequence number,
-zero-based part number, final flag, and metrics text. Short records avoid
-PALS adding continuation labels inside long samples. The pilot publishes only
-complete sequences (at most 128 parts and 16 KiB of decoded metrics text)
-and serves the in-memory cache without launching a collector on a scrape.
-Start failure and stale data don't gate model traffic.
+An absent `pilot_system.node_monitor` leaves monitoring off. An opt-in pins
+an absolute exporter executable and SHA-256, a pilot network interface, and
+a site-approved job-private port. After ordinary readiness, the pilot resolves
+one actual interface IPv4 address per allocated physical node using the
+existing host-launch path. It starts one HTTP exporter per node: locally on a
+single node, or in one job-local PALS application on a multinode allocation.
+There is no automatic restart.
+
+The exporter receives `--interface`, `--port`, `--head-ip`, and `--token-file`.
+It must bind only that interface, accept the allocated head's source IPv4,
+and require the job-private `X-First-Node-Monitor-Token` header. The pilot
+delivers the capability in an owner-only file and does not pass it as an
+argument or expose it in status. The head's existing NGINX mTLS endpoint
+accepts only a metrics-role GET at the exact incarnation/rank path and
+proxies it to the checked numeric node endpoint's `/metrics`. It does not
+forward client headers, query parameters, or a request body. The exporter
+owns background sampling, freshness, and the latest snapshot. A scrape does
+not launch a collector or PALS. Failure does not gate model traffic.
 
 The controller's private `/discovery/v1/prometheus/pilot-nodes` endpoint
-includes fresh nodes on healthy idle or serving pilots. The incarnation in each
-path prevents stale targets from scraping a replacement allocation on the same
-address. Mount an environment-specific scrape file under
+includes allocated nodes on healthy idle or serving monitoring-enabled
+pilots. A failed exporter stays discoverable so Prometheus reports `up=0`;
+a live exporter reports stale or unavailable samples separately. The
+incarnation prevents stale targets from scraping a replacement allocation on
+the same address. Mount an environment-specific scrape file under
 `/etc/prometheus/scrape.d/` if needed; the default directory is empty. Node
 targets are separate from model `/metrics` discovery.
 

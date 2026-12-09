@@ -33,6 +33,7 @@ PILOT_SERVER_CN = "first-pilot"
 PILOT_SERVER_DOMAIN = "first-pilot.internal"
 # Pilot cluster names become a DNS label in pilot_server_name.
 PILOT_CLUSTER_NAME_PATTERN = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+NODE_MONITOR_INCARNATION_PATTERN = r"^[0-9a-f]{32}$"
 
 
 def pilot_server_name(cluster_name: str) -> str:
@@ -189,17 +190,6 @@ class PilotResources(BaseModel):
     observed_at: datetime | None = None
 
 
-NODE_MONITOR_FRESH_SEC = 45.0
-
-
-class NodeMonitorStatus(BaseModel):
-    """Current scrape eligibility for one rank of the physical allocation."""
-
-    rank: int = Field(ge=0)
-    hostname: str = Field(min_length=1, max_length=253)
-    observed_at: datetime | None = None
-
-
 class PilotJobStatus(BaseModel):
     """
     Result of /status endpoint from pilot manager control API: polled by gateway
@@ -208,11 +198,10 @@ class PilotJobStatus(BaseModel):
 
     resources: PilotResources
     replicas: list[ReplicaInfo]
-    node_monitors: list[NodeMonitorStatus] | None = Field(
-        None, exclude_if=lambda value: value is None
-    )
     node_monitor_incarnation: str | None = Field(
-        None, pattern=r"^[0-9a-f]{32}$", exclude_if=lambda value: value is None
+        None,
+        pattern=NODE_MONITOR_INCARNATION_PATTERN,
+        exclude_if=lambda value: value is None,
     )
 
 

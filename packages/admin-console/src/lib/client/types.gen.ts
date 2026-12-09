@@ -1205,7 +1205,7 @@ export type NodeAdmission = {
 /**
  * NodeMonitorConfig
  *
- * One optional, site-published sampler executable for a pilot allocation.
+ * Optional site-published node exporter and its job-private endpoint.
  */
 export type NodeMonitorConfig = {
   /**
@@ -1216,6 +1216,14 @@ export type NodeMonitorConfig = {
    * Sha256
    */
   sha256: string;
+  /**
+   * Port
+   */
+  port: number;
+  /**
+   * Interface
+   */
+  interface: string;
 };
 
 /**
@@ -1701,6 +1709,10 @@ export type PilotJobFailure = {
  */
 export type PilotJobRuntime = {
   resources?: PilotResources;
+  /**
+   * Node Monitor Incarnation
+   */
+  node_monitor_incarnation?: string | null;
 };
 
 /**

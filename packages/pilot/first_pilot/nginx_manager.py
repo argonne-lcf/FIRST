@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import dedent
@@ -170,20 +171,30 @@ _conf_template_str = """
                 proxy_read_timeout 255s;
             }
 
-            {% if config.node_monitor is not none -%}
-            location ~ "^/node-metrics/[0-9a-f]{32}/(?:0|[1-9][0-9]{0,5})/metrics$" {
+            {% if monitor -%}
+            {% for address in monitor.addresses -%}
+            location = /node-metrics/{{monitor.incarnation}}/{{loop.index0}}/metrics {
                 {% for ip in config.ip_allowlist -%}
                 allow {{ip}};
                 {% endfor -%}
                 allow 127.0.0.1;
                 deny all;
-                proxy_pass http://control_api;
+                # The upstream receives only the fixed request and head capability.
+                set $args "";
+                proxy_bind {{monitor.head_ip}};
+                proxy_pass http://{{address}}:{{monitor.port}}/metrics;
+                proxy_pass_request_headers off;
                 proxy_pass_request_body off;
                 proxy_set_header Content-Length "";
+                proxy_set_header Connection close;
+                proxy_set_header X-First-Node-Monitor-Token {{monitor.token}};
+                proxy_ignore_headers X-Accel-Redirect;
                 proxy_connect_timeout 1s;
+                proxy_send_timeout 2s;
                 proxy_read_timeout 2s;
                 proxy_next_upstream off;
             }
+            {% endfor -%}
             {% endif %}
 
             # Anything not pinned by an exact-match location below does not exist.
@@ -276,6 +287,15 @@ class ReplicaUpstream(NamedTuple):
     paths: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class NodeMonitorProxy:
+    incarnation: str
+    addresses: tuple[str, ...]
+    head_ip: str
+    port: int
+    token: str = field(repr=False)
+
+
 class NginxManager:
     control_path = "/control/"
 
@@ -301,8 +321,8 @@ class NginxManager:
         self.server_crt_path = self._write_secret("server.crt", config.server_crt)
         self.server_key_path = self._write_secret("server.key", config.server_key)
 
-        self.config_path = self.tmpdir / "nginx.conf"
-        self.config_path.write_text(self.render_config(replicas=[]))
+        self._monitor: NodeMonitorProxy | None = None
+        self.config_path = self._write_secret("nginx.conf", self.render_config([]))
         self._nginx: subprocess.Popen[bytes] | None = None
 
     def _write_secret(self, name: str, content: str) -> Path:
@@ -313,7 +333,9 @@ class NginxManager:
             fp.write(content.strip() + "\n")
         return path
 
-    def render_config(self, replicas: list[ReplicaUpstream]) -> str:
+    def render_config(
+        self, replicas: list[ReplicaUpstream], monitor: NodeMonitorProxy | None = None
+    ) -> str:
         # replica.name and replica.paths are interpolated verbatim into
         # `location` directives. ReplicaStartRequest already enforces these
         # patterns; re-check here so the template can never render a value
@@ -330,11 +352,33 @@ class NginxManager:
                         f"refusing to render NGINX config: unsafe replica path {path!r}"
                     )
 
+        monitor = monitor or self._monitor
+        if monitor is not None:
+            opt = self.pilot_config.node_monitor
+            if (
+                opt is None
+                or type(monitor.port) is not int
+                or monitor.port != opt.port
+                or monitor.port == self.pilot_config.external_port
+                or re.fullmatch(r"[0-9a-f]{32}", monitor.incarnation) is None
+                or re.fullmatch(r"[0-9a-f]{64}", monitor.token) is None
+                or len(monitor.addresses) != self.pilot_config.num_nodes
+                or len(set(monitor.addresses)) != len(monitor.addresses)
+                or monitor.head_ip not in self.listen_ips
+                or monitor.head_ip not in monitor.addresses
+            ):
+                raise ValueError("invalid node monitor proxy")
+            for address in monitor.addresses:
+                ip = ipaddress.IPv4Address(address)
+                if ip.is_unspecified or ip.is_multicast:
+                    raise ValueError("invalid node monitor address")
+
         return conf_template.render(
             config=self.pilot_config,
             listen_ips=self.listen_ips,
             nginx_tmpdir=self.tmpdir.as_posix().rstrip("/"),
             replicas=replicas,
+            monitor=monitor,
             control_path=self.control_path,
             roles=PilotClientRole,
             ca_crt_path=self.ca_crt_path.as_posix(),
@@ -371,12 +415,15 @@ class NginxManager:
         except subprocess.TimeoutExpired:
             self._nginx.kill()
 
-    def reload(self, replicas: list[ReplicaUpstream]) -> None:
+    def reload(
+        self, replicas: list[ReplicaUpstream], monitor: NodeMonitorProxy | None = None
+    ) -> None:
         if self._nginx is None:
             raise RuntimeError("NGINX process is not set yet; must call start() first.")
 
-        new_config = self.tmpdir / "nginx.conf.new"
-        new_config.write_text(self.render_config(replicas))
+        new_config = self._write_secret(
+            "nginx.conf.new", self.render_config(replicas, monitor)
+        )
 
         test = subprocess.run(
             [
@@ -398,6 +445,8 @@ class NginxManager:
 
         os.replace(new_config, self.config_path)
         self._nginx.send_signal(signal.SIGHUP)
+        if monitor is not None:
+            self._monitor = monitor
 
     def _read_error_log(self) -> str:
         error_log = self.tmpdir / "nginx-error.log"

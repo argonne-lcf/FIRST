@@ -1,38 +1,24 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import socket
+import stat
+import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
-import httpx
 import pytest
-from prometheus_client.parser import text_string_to_metric_families
 from pydantic import ValidationError
 
-from first_common.schema.pilot import PilotJobStatus, PilotResources, PilotRuntimeConfig
+from first_common.schema.pilot import PilotRuntimeConfig
 from first_common.schema.types import NodeMonitorConfig, PalsDiscovery, SSHDiscovery
-from first_pilot import node_monitor
-from first_pilot.control_api import _PilotManager, app, get_manager
-from first_pilot.host_commands import host_identity, node_monitor_command
+from first_pilot import host_commands, node_monitor
+from first_pilot.host_commands import node_monitor_command
 from first_pilot.node_monitor import NodeMonitor
-
-
-def _frame(
-    host: str,
-    seq: int = 1,
-    metrics: str = "test_metric 1\n",
-    *,
-    part: int = 0,
-    final: bool = True,
-) -> str:
-    return "FIRST_NODE_METRICS_V2 " + json.dumps(
-        {"host": host, "seq": seq, "part": part, "final": final, "metrics": metrics}
-    )
 
 
 def _executable(path: Path, body: str) -> NodeMonitorConfig:
@@ -40,35 +26,44 @@ def _executable(path: Path, body: str) -> NodeMonitorConfig:
     path.write_bytes(content)
     path.chmod(0o700)
     return NodeMonitorConfig(
-        executable=path, sha256=hashlib.sha256(content).hexdigest()
+        executable=path,
+        sha256=hashlib.sha256(content).hexdigest(),
+        port=20008,
+        interface="lo",
     )
 
 
 def _wait_until(predicate: Callable[[], object]) -> None:
     deadline = time.monotonic() + 4
     while not predicate():
-        assert time.monotonic() < deadline, "sampler did not reach the expected state"
+        assert time.monotonic() < deadline, "exporter did not reach expected state"
         time.sleep(0.01)
 
 
-def test_disabled_status_stays_compatible() -> None:
-    status = PilotJobStatus(resources=PilotResources(), replicas=[])
-    assert "node_monitors" not in status.model_dump(mode="json")
-    assert "node_monitor_incarnation" not in status.model_dump(mode="json")
-
-
-def test_config_requires_absolute_canonical_shape_and_exact_sha() -> None:
-    for path, pin in [
-        ("bin/sampler", "a" * 64),
-        ("/tmp/../bin/sampler", "a" * 64),
-        ("/bin/sampler", "not-a-hash"),
-    ]:
-        with pytest.raises(ValidationError):
-            NodeMonitorConfig(executable=Path(path), sha256=pin)
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"executable": "bin/exporter"},
+        {"executable": "/tmp/../bin/exporter"},
+        {"sha256": "not-a-hash"},
+        {"port": 1023},
+        {"port": 65536},
+        {"interface": "--hsn"},
+        {"interface": "e" * 16},
+        {"interface": "hßn"},
+        {"interface": "hsn0\n"},
+        {"args": ["--any"]},
+    ],
+)
+def test_config_validates_the_fixed_cli(invalid: dict[str, object]) -> None:
+    config = {
+        "executable": "/bin/exporter",
+        "sha256": "a" * 64,
+        "port": 20008,
+        "interface": "hsn0",
+    }
     with pytest.raises(ValidationError):
-        NodeMonitorConfig.model_validate(
-            {"executable": "/bin/sampler", "sha256": "a" * 64, "args": ["--test"]}
-        )
+        NodeMonitorConfig.model_validate(config | invalid)
 
 
 def test_job_monitor_override_roundtrips_and_explicit_null_disables(
@@ -76,8 +71,12 @@ def test_job_monitor_override_roundtrips_and_explicit_null_disables(
 ) -> None:
     # JSON is a YAML subset. A previously staged YAML default must not
     # re-enable the monitor when the cluster emits an explicit null.
-    initial = NodeMonitorConfig(executable=Path("/old/exporter"), sha256="a" * 64)
-    replacement = NodeMonitorConfig(executable=Path("/new/exporter"), sha256="b" * 64)
+    initial = NodeMonitorConfig(
+        executable=Path("/old/exporter"), sha256="a" * 64, port=20008, interface="hsn0"
+    )
+    replacement = NodeMonitorConfig(
+        executable=Path("/new/exporter"), sha256="b" * 64, port=20009, interface="lo"
+    )
     staged = tmp_path / "pilot.yaml"
     staged.write_text(
         json.dumps(
@@ -110,27 +109,34 @@ def test_job_monitor_override_roundtrips_and_explicit_null_disables(
 
 
 @pytest.mark.parametrize("exists", [True, False], ids=["wrong-pin", "missing-file"])
-def test_failed_executable_check_is_diagnostic_only(
+def test_failed_pin_is_diagnostic_only(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, exists: bool
 ) -> None:
-    target = tmp_path / "sampler"
+    config = NodeMonitorConfig(
+        executable=tmp_path / "exporter", sha256="a" * 64, port=20008, interface="lo"
+    )
     proof = tmp_path / "unexpected-run"
     if exists:
-        _executable(target, f"touch {shlex.quote(str(proof))}\n")
-    config = NodeMonitorConfig(executable=target, sha256="a" * 64)
-    monitor = NodeMonitor(config, [socket.gethostname()], SSHDiscovery())
+        _executable(config.executable, f"touch {shlex.quote(str(proof))}\n")
+    routes: list[tuple[str, ...]] = []
+    monitor = NodeMonitor(
+        config,
+        [socket.gethostname()],
+        SSHDiscovery(),
+        "127.0.0.1",
+        tmp_path,
+        lambda ips, _: routes.append(ips),
+    )
     monitor.start()
     try:
-        _wait_until(lambda: "Optional node monitor" in caplog.text)
-        assert monitor.status()[0].observed_at is None
-        assert monitor.metrics(0) is None
-        assert not proof.exists()
+        _wait_until(lambda: "could not verify exporter" in caplog.text)
     finally:
         monitor.stop()
+    assert not proof.exists() and not routes
 
 
 def test_publication_path_rejects_setid_and_links(tmp_path: Path) -> None:
-    config = _executable(tmp_path / "sampler", "exit 0\n")
+    config = _executable(tmp_path / "exporter", "exit 0\n")
     config.executable.chmod(0o4700)
     with pytest.raises(ValueError, match="permissions"):
         node_monitor._verify_executable(config)
@@ -141,213 +147,148 @@ def test_publication_path_rejects_setid_and_links(tmp_path: Path) -> None:
         node_monitor._verify_executable(config.model_copy(update={"executable": link}))
 
 
-def test_local_sampler_stream_and_owned_stop(tmp_path: Path) -> None:
-    local_host = host_identity(socket.gethostname())
-    pid_file = tmp_path / "sampler-pid"
+def test_local_exporter_private_token_and_owned_stop(tmp_path: Path) -> None:
+    pid_file, token_path_file = tmp_path / "pid", tmp_path / "token-path"
     config = _executable(
-        tmp_path / "sampler",
-        f'test "$1" = --stream || exit 9\n'
+        tmp_path / "exporter",
+        'test "$*" = "--interface lo --port 20008 --head-ip 127.0.0.1 --token-file ${8}" || exit 9\n'
+        f'printf "%s" "$8" > {shlex.quote(str(token_path_file))}\n'
         f"echo $$ > {shlex.quote(str(pid_file))}\n"
-        f"printf '%s\\n' {shlex.quote(_frame(local_host))}\n"
         "exec /bin/sleep 60\n",
     )
-    monitor = NodeMonitor(config, [local_host], SSHDiscovery())
+    routes: list[tuple[tuple[str, ...], str]] = []
+    monitor = NodeMonitor(
+        config,
+        [socket.gethostname()],
+        SSHDiscovery(),
+        "127.0.0.1",
+        tmp_path,
+        lambda ips, token: routes.append((ips, token)),
+    )
     monitor.start()
     try:
-        _wait_until(lambda: monitor.metrics(0) is not None)
-        assert monitor.metrics(0) == "test_metric 1\n"
-        assert monitor.status()[0].hostname == local_host
-        assert monitor.status()[0].observed_at is not None
+        _wait_until(lambda: routes and pid_file.exists())
+        ((hosts, token),) = routes
+        assert hosts == ("127.0.0.1",) and re.fullmatch(r"[a-f0-9]{64}", token)
+        token_file = Path(token_path_file.read_text())
+        assert token_file.parent.parent == tmp_path
+        assert token_file.read_bytes() == token.encode()
+        assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(token_file.parent.stat().st_mode) == 0o700
         pid = int(pid_file.read_text())
         assert os.getpgid(pid) == pid
+        assert token.encode() not in (Path("/proc") / str(pid) / "cmdline").read_bytes()
+        assert token.encode() not in (Path("/proc") / str(pid) / "environ").read_bytes()
     finally:
         monitor.stop()
-    assert monitor.metrics(0) is None and monitor.status()[0].observed_at is None
+    assert not token_file.parent.exists()
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-    monitor.stop()  # A duplicate stop is a no-op.
-
-
-def test_partial_pals_start_keeps_valid_rank_and_rejects_misdirected_frames(
-    tmp_path: Path,
-) -> None:
-    config = _executable(tmp_path / "sampler", "exit 0\n")
-    good = "node-a.site 0: " + _frame("node-a", seq=3)
-    old = "node-a.site 0: " + _frame("node-a", seq=2, metrics="bad_replay 1\n")
-    wrong = "node-a.site 1: " + _frame("node-b")
-    huge = "node-b.site 1: " + _frame("node-b", metrics="x" * 16384 + "\n")
-    late = "node-c.site 2: " + _frame("node-c", metrics="after_big_frame 1\n")
-    fake_launcher = _executable(
-        tmp_path / "pals",
-        f"printf '%s\\n' {' '.join(map(shlex.quote, (wrong, huge, good, old, late)))}\n"
-        "exec /bin/sleep 60\n",
-    ).executable
-    discovery = PalsDiscovery(launcher_path=fake_launcher)
-    hosts = ["node-a.site", "node-b.site", "node-c.site"]
-    command, labelled = node_monitor_command(config.executable, hosts, discovery)
-    assert labelled and command.count("--no-abort-on-failure") == 1
-    assert command[command.index("--timeout") + 1] == "0"
-    assert command[command.index("--ppn") + 1] == "1"
-    assert command[-2:] == [str(config.executable), "--stream"]
-    monitor = NodeMonitor(config, hosts, discovery)
     monitor.start()
-    try:
-        _wait_until(lambda: monitor.metrics(2) is not None)
-        assert [monitor.metrics(rank) for rank in range(3)] == [
-            "test_metric 1\n",
-            None,
-            "after_big_frame 1\n",
-        ]
-        assert [node.observed_at is not None for node in monitor.status()] == [
-            True,
-            False,
-            True,
-        ]
-    finally:
-        monitor.stop()
+    monitor.stop()
+    assert len(routes) == 1
+
+
+def test_multinode_launcher_keeps_one_resident_rank_per_host(tmp_path: Path) -> None:
+    config = _executable(tmp_path / "exporter", "exit 0\n")
+    fake_pals = _executable(tmp_path / "pals", "exit 0\n").executable
+    command = [
+        str(config.executable),
+        "--interface",
+        "hsn0",
+        "--port",
+        "20008",
+        "--head-ip",
+        "10.0.0.1",
+        "--token-file",
+        "/private/token",
+    ]
+    hosts = ["node-a.site", "node-b.site"]
+    ran = node_monitor_command(command, hosts, PalsDiscovery(launcher_path=fake_pals))
+    assert ran[0] == str(fake_pals)
+    assert "--no-abort-on-failure" in ran and "--genvnone" in ran
+    assert "--label" not in ran
+    assert ran[ran.index("--timeout") + 1] == "0"
+    assert ran[ran.index("--ppn") + 1] == "1"
+    assert ran[ran.index("-n") + 1] == "2"
+    assert ran[-len(command) :] == command
 
 
 @pytest.mark.parametrize(
-    "fields",
+    "ips",
     [
-        b'"seq":1,"seq":2,"part":0,"final":true,"metrics":"a 1\\n"',
-        b'"seq":true,"part":0,"final":true,"metrics":"a 1\\n"',
-        b'"seq":1,"part":true,"final":false,"metrics":"a 1\\n"',
-        b'"seq":1,"part":128,"final":false,"metrics":"a 1\\n"',
-        b'"seq":1,"part":0,"final":1,"metrics":"a 1\\n"',
-        b'"seq":1,"part":0,"final":true,"metrics":"\\ud800\\n"',
-        b'"seq":1,"part":0,"final":true,"metrics":"a 1\\n","url":"x"',
+        {"head": "10.0.0.1", "peer": "10.0.0.1"},
+        {"head": "10.0.0.3", "peer": "10.0.0.2"},
+        {"head": "10.0.0.1", "peer": "127.0.0.2"},
+        {"head": "10.0.0.1", "peer": "0.0.0.0"},
+        {"head": "10.0.0.1", "peer": "ff02::1"},
+        {"head": "10.0.0.1", "peer": "10.0.0.2\n10.0.0.3"},
     ],
 )
-def test_stream_rejects_malformed_frames(fields: bytes) -> None:
-    frame = b'FIRST_NODE_METRICS_V2 {"host":"node",' + fields + b"}"
-    assert node_monitor._parse_chunk(frame, ("node",), labelled=False) is None
-
-
-def test_pals_long_record_regression_and_atomic_reassembly(tmp_path: Path) -> None:
-    config = _executable(tmp_path / "sampler", "exit 0\n")
-    monitor = NodeMonitor(config, ["node.site", "peer.site"], SSHDiscovery())
-    label = "node.site 0: "
-    chunks = [
-        "".join(f'test_metric{{index="{i}"}} 1\n' for i in range(start, start + 12))
-        for start in range(0, 240, 12)
-    ]
-    expected = "".join(chunks)
-    # Dev PALS injected an extra FQDN/rank tag mid-record, inside the JSON
-    # string. The JSON still parsed, but its metric exposition was corrupted.
-    old = "FIRST_NODE_METRICS_V1 " + json.dumps(
-        {"host": "node", "seq": 1, "metrics": expected}
+def test_invalid_ip_inventory_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ips: dict[str, str]
+) -> None:
+    monkeypatch.setattr(socket, "gethostname", lambda: "head")
+    monkeypatch.setattr(node_monitor, "run_on_hosts", lambda *_: ips)
+    monitor = NodeMonitor(
+        _executable(tmp_path / "exporter", "exit 0\n"),
+        ["head", "peer"],
+        PalsDiscovery(launcher_path=Path("/bin/pals")),
+        "10.0.0.1",
+        tmp_path,
+        lambda *_: None,
     )
-    split = old.index("} 1", 4090) + 2
-    corrupted = old[:split] + label + old[split:]
-    old_body = json.loads(corrupted.split(" ", 1)[1])["metrics"]
-    assert label in old_body
     with pytest.raises(ValueError):
-        list(text_string_to_metric_families(old_body))
-    monitor._accept((label + corrupted).encode(), labelled=True)
-    assert monitor.metrics(0) is None
-
-    for part, chunk in enumerate(chunks):
-        final = part == len(chunks) - 1
-        frame = label + _frame("node", 2, chunk, part=part, final=final)
-        monitor._accept(frame.encode(), labelled=True)
-        if part == 0:
-            monitor._accept(("peer.site 1: " + _frame("peer")).encode(), labelled=True)
-        if not final:
-            assert monitor.metrics(0) is None
-    actual = monitor.metrics(0)
-    assert actual == expected
-    families = list(text_string_to_metric_families(actual))
-    assert sum(len(family.samples) for family in families) == 240
-    assert monitor.metrics(1) == "test_metric 1\n"
+        monitor._addresses()
 
 
-def test_invalid_sequence_cannot_refresh_sample_or_mix_parts(tmp_path: Path) -> None:
-    monitor = NodeMonitor(
-        _executable(tmp_path / "sampler", "exit 0\n"), ["node"], SSHDiscovery()
-    )
-
-    def accept(seq: int, part: int, final: bool) -> None:
-        monitor._accept(
-            _frame(
-                "node", seq, f"test_metric {seq}\n", part=part, final=final
-            ).encode(),
-            labelled=False,
-        )
-
-    accept(1, 0, True)
-    seen = monitor.status()[0].observed_at
-    accept(2, 0, False)
-    accept(2, 2, True)  # Gap invalidates seq 2.
-    accept(2, 1, True)
-    accept(3, 1, True)  # Start out of order; cannot reopen seq 3.
-    accept(3, 0, True)
-    accept(4, 0, False)
-    accept(4, 0, False)  # Duplicate invalidates seq 4.
-    accept(4, 1, True)
-    accept(5, 0, False)  # An abandoned sample does not affect seq 6.
-    assert monitor.metrics(0) == "test_metric 1\n"
-    assert monitor.status()[0].observed_at == seen
-    accept(6, 0, False)
-    accept(5, 1, True)
-    accept(6, 1, True)
-    assert monitor.metrics(0) == "test_metric 6\ntest_metric 6\n"
-    accept(6, 0, True)
-    assert monitor.metrics(0) == "test_metric 6\ntest_metric 6\n"
-
-
-def test_record_and_total_sample_caps(tmp_path: Path) -> None:
-    monitor = NodeMonitor(
-        _executable(tmp_path / "sampler", "exit 0\n"), ["node"], SSHDiscovery()
-    )
-    # JSON-escaped size, not just decoded bytes, limits each record.
-    too_many_escapes = _frame("node", metrics='"' * 256 + "\n")
-    assert (
-        node_monitor._parse_chunk(too_many_escapes.encode(), ("node",), labelled=False)
-        is None
-    )
-    for part in range(33):
-        # 32 x 512 decoded bytes fit; the final chunk goes over the sample cap.
-        metrics = "x" * 512 if part < 32 else "test_metric 1\n"
-        monitor._accept(
-            _frame("node", metrics=metrics, part=part, final=part == 32).encode(),
-            labelled=False,
-        )
-    assert monitor.metrics(0) is None
-    monitor._accept(_frame("node", 2).encode(), labelled=False)
-    assert monitor.metrics(0) == "test_metric 1\n"
-
-
-async def test_cached_route_and_incarnation(
+def test_stop_during_bounded_address_probe_never_starts_exporter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = _executable(tmp_path / "sampler", "exit 0\n")
-    monitor = NodeMonitor(config, ["node"], SSHDiscovery())
-    holder = SimpleNamespace(node_monitor=monitor)
-    app.dependency_overrides[get_manager] = lambda: cast(_PilotManager, holder)
-    transport = httpx.ASGITransport(app=app)
+    entered, resume = threading.Event(), threading.Event()
+    host = socket.gethostname()
+
+    def probe(*_: object) -> dict[str, str]:
+        entered.set()
+        assert resume.wait(4)
+        return {host: "127.0.0.1"}
+
+    monkeypatch.setattr(node_monitor, "run_on_hosts", probe)
+    config = _executable(tmp_path / "exporter", "touch unexpected\n")
+    monitor = NodeMonitor(
+        config, [host], SSHDiscovery(), "127.0.0.1", tmp_path, lambda *_: None
+    )
+    processes: list[object] = []
+    monkeypatch.setattr(monitor, "_serve", lambda *args: processes.append(args))
+    monitor.start()
+    stopper = threading.Thread(target=monitor.stop)
     try:
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://pilot"
-        ) as cli:
-            prefix = f"/node-metrics/{monitor.incarnation}"
-            assert (await cli.get(f"{prefix}/1/metrics")).status_code == 404
-            assert (await cli.get(f"{prefix}/0/metrics")).status_code == 503
-            monitor._accept(_frame("node").encode(), labelled=False)
-            result = await cli.get(f"{prefix}/0/metrics")
-            assert result.status_code == 200 and result.text == "test_metric 1\n"
-            assert (
-                result.headers["content-type"]
-                == "text/plain; version=0.0.4; charset=utf-8"
-            )
-            other = "0" * 32 if monitor.incarnation != "0" * 32 else "1" * 32
-            assert (
-                await cli.get(f"/node-metrics/{other}/0/metrics")
-            ).status_code == 404
-            monkeypatch.setattr(node_monitor, "NODE_MONITOR_FRESH_SEC", 0)
-            assert (await cli.get(f"{prefix}/0/metrics")).status_code == 503
-            assert monitor.status()[0].observed_at is None
-            holder.node_monitor = None
-            assert (await cli.get(f"{prefix}/0/metrics")).status_code == 404
+        assert entered.wait(4)
+        stopper.start()
+        _wait_until(monitor._stop.is_set)
     finally:
-        del app.dependency_overrides[get_manager]
+        resume.set()
+        monitor.stop()
+        stopper.join(timeout=4)
+    assert not processes
+
+
+def test_host_probe_keeps_the_virtual_environment_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(socket, "gethostname", lambda: "head")
+    venv_python = tmp_path / "python"
+    venv_python.symlink_to(sys.executable)
+
+    def fake_run(command: list[str], _: float) -> str:
+        assert command[4] == str(venv_python)
+        mark = re.search(r"FIRST_HOST_COMMAND_[0-9a-f]+", command[2])
+        assert mark is not None
+        return f"10.0.0.1\n\n{mark[0]}:head:0\n"
+
+    monkeypatch.setattr(host_commands, "_run", fake_run)
+    assert host_commands.run_on_hosts(
+        [str(venv_python), "-IB", "-c", "pass"],
+        ["head"],
+        PalsDiscovery(launcher_path=Path("/not-used")),
+    ) == {"head": "10.0.0.1"}

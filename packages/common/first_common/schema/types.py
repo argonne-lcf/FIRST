@@ -318,12 +318,14 @@ GpuDiscovery = Annotated[
 
 
 class NodeMonitorConfig(BaseModel):
-    """One optional, site-published sampler executable for a pilot allocation."""
+    """Optional site-published node exporter and its job-private endpoint."""
 
     model_config = ConfigDict(extra="forbid")
 
     executable: Path
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    port: int = Field(ge=1024, le=65535)
+    interface: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$")
 
     @field_validator("executable")
     @classmethod

@@ -79,7 +79,9 @@ def run_on_hosts(
             raise RuntimeError(
                 f"required {command[0]} is unavailable on the pilot PATH"
             )
-        command = [str(Path(executable).resolve()), *command[1:]]
+        # A venv's Python symlink selects the environment; resolving it to
+        # the base interpreter would hide the pilot and its dependencies.
+        command = [os.path.abspath(executable), *command[1:]]
 
     marker = f"FIRST_HOST_COMMAND_{uuid.uuid4().hex}"
     native_command = _completed_command(command, marker)
@@ -158,6 +160,7 @@ def _pals_command(
     launcher_path: Path,
     timeout: int,
     abort_on_failure: bool,
+    label_output: bool = True,
 ) -> list[str]:
     """Build one labeled rank per host using the allocation's PALS routing."""
     pals = _require_executable(launcher_path, label="PALS launcher")
@@ -172,8 +175,7 @@ def _pals_command(
         "--pmi=pmix",
         "--genvnone",
         "--no-transfer",
-        "--line-buffer",
-        "--label",
+        *(["--line-buffer", "--label"] if label_output else []),
         "--abort-on-failure" if abort_on_failure else "--no-abort-on-failure",
         "--timeout",
         str(timeout),
@@ -188,25 +190,20 @@ def _pals_command(
 
 
 def node_monitor_command(
-    executable: Path, hostnames: list[str], discovery: GpuDiscovery
-) -> tuple[list[str], bool]:
-    """Return a resident sampler command and whether its output has PALS labels."""
-    command = [str(executable), "--stream"]
+    command: list[str], hostnames: list[str], discovery: GpuDiscovery
+) -> list[str]:
+    """Start a resident exporter per physical node without aborting its peers."""
     if len(hostnames) == 1 and host_matches(socket.gethostname(), hostnames[0]):
-        return command, False
+        return command
     if isinstance(discovery, SSHDiscovery):
         raise RuntimeError("multi-node monitoring requires a supported host launcher")
-    return (
-        _pals_command(
-            command,
-            num_hosts=len(hostnames),
-            launcher_path=discovery.launcher_path,
-            # Samplers follow the allocation lifetime. The pilot owns local
-            # launcher shutdown; peers continue if one rank fails.
-            timeout=0,
-            abort_on_failure=False,
-        ),
-        True,
+    return _pals_command(
+        command,
+        num_hosts=len(hostnames),
+        launcher_path=discovery.launcher_path,
+        timeout=0,
+        abort_on_failure=False,
+        label_output=False,
     )
 
 

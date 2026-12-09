@@ -106,13 +106,8 @@ class Keys:
 
     @staticmethod
     def pilot_job_resources(uid: int) -> str:
-        """JSON Blob of serialized PilotResources"""
+        """JSON blob of PilotJobRuntime."""
         return f"pilot_job:{uid}:resources"
-
-    @staticmethod
-    def pilot_node_targets(uid: int) -> str:
-        """Short-lived node monitor discovery receipt for one pilot."""
-        return f"pilot_job:{uid}:node_targets"
 
     @staticmethod
     def autoscaler_model(model: str) -> str:

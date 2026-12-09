@@ -455,9 +455,8 @@ _AUTHZ_MATRIX = [
     ("unknown", "GET", "/control/logs/r0", DENIED),
     ("unknown", "POST", "/replicas/r0/v1/chat/completions", DENIED),
     ("unknown", "GET", "/replicas/r0/metrics", DENIED),
-    # An unknown incarnation is answered by the internal API (404 JSON), not
-    # by NGINX. This positively proves that only first-metrics can scrape.
-    ("metrics", "GET", f"/node-metrics/{'a' * 32}/0/metrics", CONTROL_API),
+    # A metrics role passes authorization but an unknown incarnation has no route.
+    ("metrics", "GET", f"/node-metrics/{'a' * 32}/0/metrics", NOT_EXPOSED),
     ("metrics", "POST", f"/node-metrics/{'a' * 32}/0/metrics", DENIED),
     ("metrics", "GET", f"/node-metrics/{'a' * 32}/00/metrics", DENIED),
     ("router", "GET", f"/node-metrics/{'a' * 32}/0/metrics", DENIED),
@@ -467,7 +466,7 @@ _AUTHZ_MATRIX = [
 ]
 
 
-async def test_idle_pilot_exposes_fresh_node_sample(
+async def test_idle_pilot_proxies_node_metrics_and_retains_failed_target(
     submitter: PilotSubmitter,
     scheduler: LocalSchedulerAdapter,
     pilot_pki: PilotPKI,
@@ -476,37 +475,74 @@ async def test_idle_pilot_exposes_fresh_node_sample(
     sampler = workdir / "sampler"
     sampler.write_text(
         f"#!{sys.executable}\n"
-        "import json, signal, socket\n"
-        "host = socket.gethostname().split('.', 1)[0].lower()\n"
-        "print('FIRST_NODE_METRICS_V2 ' + json.dumps("
-        "{'host': host, 'seq': 1, 'part': 0, 'final': False,"
-        " 'metrics': 'test_node_counter '}), flush=True)\n"
-        "print('FIRST_NODE_METRICS_V2 ' + json.dumps("
-        "{'host': host, 'seq': 1, 'part': 1, 'final': True,"
-        " 'metrics': '3\\n'}), flush=True)\n"
-        "signal.pause()\n"
+        """\
+import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+p = argparse.ArgumentParser()
+p.add_argument("--interface")
+p.add_argument("--port", type=int)
+p.add_argument("--head-ip")
+p.add_argument("--token-file", type=Path)
+a = p.parse_args()
+token = a.token_file.read_text().strip()
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        good = (self.path == "/metrics"
+                and self.client_address[0] == a.head_ip
+                and self.headers.get("X-First-Node-Monitor-Token") == token
+                and self.headers.get("X-Client-Injected") is None
+                and self.headers.get("Content-Length") is None)
+        self.send_response(200 if good else 403)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.end_headers()
+        if good:
+            self.wfile.write(b"test_node_counter 3\\n")
+
+with HTTPServer((a.head_ip, a.port), Handler) as server:
+    server.timeout = 0.1
+    while not Path(__file__).with_name("stop-sampler").exists():
+        server.handle_request()
+"""
     )
     sampler.chmod(0o700)
     submitter.pilot_config.node_monitor = NodeMonitorConfig(
-        executable=sampler, sha256=hashlib.sha256(sampler.read_bytes()).hexdigest()
+        executable=sampler,
+        sha256=hashlib.sha256(sampler.read_bytes()).hexdigest(),
+        interface="lo",
+        port=_free_port_window(),
     )
     addr = await _submit_and_wait_ready(submitter, scheduler, "nmetrics")
     async with _control_client(pilot_pki, _control_base_url(addr)) as control:
-        async with asyncio.timeout(5):
-            while True:
-                status = PilotJobStatus.model_validate(
-                    (await control.get("status")).json()
-                )
-                if status.node_monitors and status.node_monitors[0].observed_at:
-                    break
-                await asyncio.sleep(0.05)
+        status = PilotJobStatus.model_validate((await control.get("status")).json())
     assert status.node_monitor_incarnation is not None
     assert not status.replicas
     context = pilot_pki.client_context(pilot_pki.clients[PilotClientRole.metrics])
+    route = f"/node-metrics/{status.node_monitor_incarnation}/0/metrics"
     async with httpx.AsyncClient(verify=context, base_url=addr.base_url) as metrics:
-        response = await metrics.get(
-            f"/node-metrics/{status.node_monitor_incarnation}/0/metrics"
-        )
+        async with asyncio.timeout(10):
+            while True:
+                response = await metrics.request(
+                    "GET",
+                    route + "?ignored=query",
+                    headers={
+                        "X-First-Node-Monitor-Token": "not-the-pilot-token",
+                        "X-Client-Injected": "not-forwarded",
+                    },
+                    content=b"not-forwarded",
+                )
+                if response.status_code not in (404, 502):
+                    break
+                await asyncio.sleep(0.05)
+        (workdir / "stop-sampler").touch()
+        async with asyncio.timeout(10):
+            while (await metrics.get(route)).status_code != 502:
+                await asyncio.sleep(0.05)
+    async with _control_client(pilot_pki, _control_base_url(addr)) as control:
+        after = PilotJobStatus.model_validate((await control.get("status")).json())
+        assert after.node_monitor_incarnation == status.node_monitor_incarnation
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
     assert response.text == "test_node_counter 3\n"
@@ -525,7 +561,10 @@ async def test_authorization_matrix(
     One pilot and replica serve the whole matrix; each row is a subtest.
     """
     submitter.pilot_config.node_monitor = NodeMonitorConfig(
-        executable=workdir / "missing-sampler", sha256="0" * 64
+        executable=workdir / "missing-sampler",
+        sha256="0" * 64,
+        interface="lo",
+        port=_free_port_window(),
     )
     addr = await _submit_and_wait_ready(submitter, scheduler, "gamma")
     async with _control_client(pilot_pki, _control_base_url(addr)) as control:
@@ -584,13 +623,12 @@ async def test_authorization_matrix(
 
         # The enabled monitor's binary is absent. It can neither keep the pilot
         # offline nor return successful zero/stale samples for the assigned node.
-        stale = await send(
+        unavailable = await send(
             "metrics",
             "GET",
             f"/node-metrics/{status.node_monitor_incarnation}/0/metrics",
         )
-        assert stale.status_code == 503
-        assert stale.json()["detail"] == "Node metrics are not fresh"
+        assert unavailable.status_code == 404
     finally:
         for client in clients.values():
             await client.aclose()

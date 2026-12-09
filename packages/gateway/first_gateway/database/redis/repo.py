@@ -3,10 +3,8 @@
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
-from first_common.schema.pilot import NodeMonitorStatus
 from first_common.schema.resources.runtime import (
     AutoscalerModelRuntime,
     BackendRuntime,
@@ -16,13 +14,6 @@ from first_common.schema.resources.runtime import (
 )
 
 from .keys import Keys
-
-
-class PilotNodeTargets(BaseModel):
-    """Fresh rank observations from the last successful pilot status."""
-
-    incarnation: str = Field(pattern=r"^[0-9a-f]{32}$")
-    nodes: list[NodeMonitorStatus]
 
 
 def _parse_backend_runtime(inflight_raw: Any, errors_raw: Any) -> BackendRuntime:
@@ -140,24 +131,6 @@ class RedisRepo:
         blobs = await self.client.mget(keys)
         return [
             PilotJobRuntime.model_validate_json(blob) if blob else None
-            for blob in blobs
-        ]
-
-    async def set_pilot_node_targets(self, uid: int, targets: PilotNodeTargets) -> None:
-        # Normal status polls are every 10 seconds. Do not advertise a cached
-        # node indefinitely when its observer stops refreshing status.
-        await self.client.set(
-            Keys.pilot_node_targets(uid), targets.model_dump_json(), ex=30
-        )
-
-    async def get_pilot_node_targets(
-        self, uids: list[int]
-    ) -> list[PilotNodeTargets | None]:
-        if not uids:
-            return []
-        blobs = await self.client.mget([Keys.pilot_node_targets(uid) for uid in uids])
-        return [
-            PilotNodeTargets.model_validate_json(blob) if blob else None
             for blob in blobs
         ]
 

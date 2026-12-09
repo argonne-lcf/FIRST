@@ -2,13 +2,14 @@ import logging
 import socket
 import threading
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, AsyncGenerator, cast
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from first_common.errors import FirstError, ReplicaStartError
 from first_common.schema.pilot import (
@@ -23,6 +24,7 @@ from .admission import admit_nodes
 from .host_commands import resolve_interface_ips
 from .nginx_manager import (
     NginxManager,
+    NodeMonitorProxy,
     ReplicaUpstream,
     check_server_cert_expiry,
     check_server_cert_name,
@@ -41,18 +43,35 @@ class _PilotManager:
         interface_ips = resolve_interface_ips(config.network_interfaces)
         self.nginx = NginxManager(self.config, nginx_tmpdir, interface_ips)
         self.replica_manager = ReplicaManager(self.config)
-        self.node_monitor = (
-            NodeMonitor(
-                config.node_monitor,
-                self.replica_manager.node_hostnames,
-                config.gpu_discovery,
-            )
-            if config.node_monitor is not None
-            else None
-        )
         # Serializes snapshot + reload so a concurrent start/stop cannot apply
         # an older replica set after a newer one.
         self._nginx_lock = threading.Lock()
+        self._stopping = False
+        self.node_monitor: NodeMonitor | None = None
+        opt = config.node_monitor
+        if opt is not None:
+            head_ip = None
+            if (
+                opt.interface in config.network_interfaces
+                and opt.port != config.external_port
+            ):
+                try:
+                    head_ip = resolve_interface_ips([opt.interface])[0]
+                except RuntimeError:
+                    pass  # Monitoring does not change admission or readiness.
+            if head_ip is not None:
+                self.node_monitor = NodeMonitor(
+                    opt,
+                    self.replica_manager.node_hostnames,
+                    config.gpu_discovery,
+                    head_ip,
+                    config.workdir,
+                    partial(
+                        self._install_monitor_routes, head_ip=head_ip, port=opt.port
+                    ),
+                )
+            else:
+                logger.warning("Optional node monitor: interface or port not usable")
         self._endpoint = AddressInfo(
             hostname=socket.gethostname(),
             ip=interface_ips[0],
@@ -72,18 +91,34 @@ class _PilotManager:
             self.node_monitor.start()
 
     def stop(self) -> None:
+        with self._nginx_lock:
+            self._stopping = True
+            self.nginx.stop()
         if self.node_monitor is not None:
             self.node_monitor.stop()
-        self.nginx.stop()
         self.replica_manager.stop_all()
 
     def _reload_nginx(self) -> None:
         with self._nginx_lock:
-            upstreams = [
-                ReplicaUpstream(name=r.name, uds=r.uds, paths=r.proxy_paths)
-                for r in self.replica_manager.get_replicas()
-            ]
-            self.nginx.reload(upstreams)
+            self.nginx.reload(self._replica_upstreams())
+
+    def _replica_upstreams(self) -> list[ReplicaUpstream]:
+        return [
+            ReplicaUpstream(name=r.name, uds=r.uds, paths=r.proxy_paths)
+            for r in self.replica_manager.get_replicas()
+        ]
+
+    def _install_monitor_routes(
+        self, addresses: tuple[str, ...], token: str, *, head_ip: str, port: int
+    ) -> None:
+        with self._nginx_lock:
+            if not self._stopping and self.node_monitor is not None:
+                self.nginx.reload(
+                    self._replica_upstreams(),
+                    NodeMonitorProxy(
+                        self.node_monitor.incarnation, addresses, head_ip, port, token
+                    ),
+                )
 
     def _replica_url(self, name: str) -> str:
         return f"{self._endpoint.base_url}/replicas/{name}/"
@@ -139,7 +174,6 @@ class _PilotManager:
         return PilotJobStatus(
             resources=self.replica_manager.get_resources(),
             replicas=replica_statuses,
-            node_monitors=self.node_monitor.status() if self.node_monitor else None,
             node_monitor_incarnation=self.node_monitor.incarnation
             if self.node_monitor
             else None,
@@ -205,21 +239,6 @@ def stop_replica(replica_name: str, request: Request, manager: PilotManager) -> 
 @app.get("/status", response_model=PilotJobStatus)
 def get_status(manager: PilotManager) -> PilotJobStatus:
     return manager.get_status()
-
-
-@app.get("/node-metrics/{incarnation}/{rank}/metrics", response_model=None)
-def get_node_metrics(incarnation: str, rank: int, manager: PilotManager) -> Response:
-    monitor = manager.node_monitor
-    if (
-        monitor is None
-        or incarnation != monitor.incarnation
-        or not 0 <= rank < len(monitor.hosts)
-    ):
-        raise HTTPException(status_code=404)
-    metrics = monitor.metrics(rank)
-    if metrics is None:
-        raise HTTPException(status_code=503, detail="Node metrics are not fresh")
-    return Response(metrics, media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
 @app.get("/logs/{replica_name:path}")
