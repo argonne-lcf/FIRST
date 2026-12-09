@@ -699,6 +699,22 @@ async def test_live_manifests_export_round_trip(
     assert not (plan.to_add or plan.to_update or plan.to_delete)
 
 
+def test_export_keeps_union_tags(tmp_path: Path) -> None:
+    """A union member chosen by its default tag still exports the tag, so the
+    export reloads (exclude_defaults would otherwise drop `method: pals`)."""
+    from first_common.schema.types import PalsDiscovery
+    from first_gateway.admin.cli import manifests_yaml
+
+    resources = _load("baseline")
+    (cluster,) = [r for r in resources if r.kind == "Cluster"]
+    cluster.spec.pilot_system.gpu_discovery = PalsDiscovery(  # type: ignore[attr-defined]
+        launcher_path=Path("/opt/mpiexec")
+    )
+
+    (tmp_path / "export.yaml").write_text(manifests_yaml(resources))
+    assert load_resources_from_yaml(tmp_path) == resources
+
+
 async def test_upsert_changes_only_given_resources(
     control_client: httpx.AsyncClient, baseline_plan: ResourceChangePlan
 ) -> None:

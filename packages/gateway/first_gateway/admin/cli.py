@@ -5,11 +5,11 @@ import sys
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args, get_origin
 
 import httpx
 import typer
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.padding import Padding
@@ -365,9 +365,40 @@ def print_plan(plan: ResourceChangePlan, labels: _ChangeLabels = PLAN_LABELS) ->
     console.print()
 
 
+def _restore_tags(value: Any, dumped: Any) -> None:
+    """Put back the single-value Literal fields `exclude_defaults` dropped.
+
+    Such a field carries nothing but a union's tag (e.g. `method: "pals"`), and
+    a discriminated union cannot be loaded without it.
+    """
+    if isinstance(value, BaseModel) and isinstance(dumped, dict):
+        for name, field in type(value).model_fields.items():
+            attr = getattr(value, name)
+            if (
+                name not in dumped
+                and get_origin(field.annotation) is Literal
+                and len(get_args(field.annotation)) == 1
+            ):
+                dumped[name] = attr
+            elif name in dumped:
+                _restore_tags(attr, dumped[name])
+    elif isinstance(value, (list, tuple)) and isinstance(dumped, list):
+        for v, d in zip(value, dumped):
+            _restore_tags(v, d)
+    elif isinstance(value, dict) and isinstance(dumped, dict):
+        for k, d in dumped.items():
+            if k in value:
+                _restore_tags(value[k], d)
+
+
 def manifests_yaml(resources: list[ResourceManifest]) -> str:
-    """Manifests as `load_resources_from_yaml` reads them, defaults omitted."""
-    docs = [r.model_dump(mode="json", exclude_defaults=True) for r in resources]
+    """Manifests as `load_resources_from_yaml` reads them, defaults omitted
+    except the tags of discriminated unions."""
+    docs = []
+    for r in resources:
+        doc = r.model_dump(mode="json", exclude_defaults=True)
+        _restore_tags(r, doc)
+        docs.append(doc)
     return safe_dump_all(docs, sort_keys=False)
 
 
