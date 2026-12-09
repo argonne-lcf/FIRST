@@ -503,6 +503,23 @@ async def test_authorization_matrix(
         for caller, method, target, expected in _AUTHZ_MATRIX:
             with subtests.test(f"{caller} {method} {target}"):
                 assert _outcome(await send(caller, method, target)) == expected
+
+        # Exercise real proxy requests with synthetic values that must never
+        # be copied into either NGINX access log (even where the backend can see them).
+        canary_headers = {
+            "Authorization": "Bearer log-header-canary",
+            "Referer": "https://example.test/?log-referrer-canary",
+        }
+        response = await clients["control"].get(
+            "/control/status?log-query-canary=1", headers=canary_headers
+        )
+        assert response.status_code == 200
+        response = await clients["router"].post(
+            "/replicas/r0/v1/chat/completions?log-query-canary=1",
+            json={"prompt": "log-body-canary"},
+            headers=canary_headers,
+        )
+        assert response.status_code == 200
     finally:
         for client in clients.values():
             await client.aclose()
@@ -516,6 +533,9 @@ async def test_authorization_matrix(
         assert resp.status_code == 400
         assert "The SSL certificate error" in resp.text
 
+    # Flush both NGINX workers before checking that the canary values are absent.
+    await asyncio.to_thread(scheduler.close)
+
     with subtests.test("rejected control requests are audited"):
         # Neither rejection reaches the /control/ location: the role check and
         # the client-certificate check both answer at server level.
@@ -528,7 +548,7 @@ async def test_authorization_matrix(
 
         denied = (
             f"CN={PilotClientRole.router.value}",
-            "POST //control/start-replica HTTP/1.1",
+            "POST /control/start-replica HTTP/1.1",
             403,
         )
         bad_cert = (f"CN={PILOT_SERVER_CN}", "GET /control/status HTTP/1.1", 400)
@@ -536,11 +556,57 @@ async def test_authorization_matrix(
             workdir / "audit" / "gamma.control-access.jsonl",
             lambda records: {denied, bad_cert} <= set(rejections(records)),
         )
-        # Data-plane traffic stays out of the control audit log, but is kept
-        # in the full access log next to it.
         assert all(r["uri"].startswith("/control/") for r in records)
-        access_log = (workdir / "audit" / "gamma.access.log").read_text()
-        assert "POST /replicas/r0/v1/chat/completions HTTP/1.1" in access_log
+
+    with subtests.test("proxy timings and classes without raw request data"):
+        path = workdir / "audit" / "gamma.access.log"
+        traffic = {"inference", "control", "metrics"}
+        records = await _wait_for_jsonl(
+            path,
+            lambda rows: (
+                {
+                    r["traffic"]
+                    for r in rows
+                    if r["status"] == 200 and r["upstream_status"] == "200"
+                }
+                >= traffic
+            ),
+        )
+        for name in traffic:
+            row = next(
+                r for r in records if r["traffic"] == name and r["status"] == 200
+            )
+            assert row["upstream_status"] == "200"
+            assert (
+                isinstance(row["body_bytes_sent"], int) and row["body_bytes_sent"] >= 0
+            )
+            assert row["request_time"] >= 0
+            for phase in ("connect", "header", "response"):
+                assert re.fullmatch(r"\d+\.\d{3}", row[f"upstream_{phase}_time"])
+        denied = next(
+            r for r in records if r["traffic"] == "control" and r["status"] == 403
+        )
+        assert all(
+            denied[k] == ""
+            for k in (
+                "upstream_status",
+                "upstream_connect_time",
+                "upstream_header_time",
+                "upstream_response_time",
+            )
+        )
+        audit_path = workdir / "audit" / "gamma.control-access.jsonl"
+        for log in (path, audit_path):
+            raw = log.read_text()
+            assert not any(
+                key in raw
+                for key in (
+                    "log-header-canary",
+                    "log-referrer-canary",
+                    "log-query-canary",
+                    "log-body-canary",
+                )
+            )
 
 
 async def test_server_name_pins_cluster(

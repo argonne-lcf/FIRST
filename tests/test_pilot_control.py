@@ -78,9 +78,10 @@ def test_control_requests_are_audited_with_the_authenticated_subject() -> None:
     ) in http_level
     # The full access log is kept next to it rather than in the job tmpdir.
     assert (
-        "access_log /tmp/audit/alpha.access.log combined buffer=64k flush=5s;"
+        "access_log /tmp/audit/alpha.access.log pilot_proxy buffer=64k flush=5s;"
     ) in http_level
-    assert '"~^/control/" 1;' in http_level
+    assert '"~^/control/" control;' in http_level
+    assert "map $proxy_traffic $audit_control" in http_level
     assert "access_log" not in control
 
 

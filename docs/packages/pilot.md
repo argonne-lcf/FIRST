@@ -152,9 +152,16 @@ These live under `workdir`, not the per-job tmpdir, so they outlive the allocati
   NGINX authenticated (`$ssl_client_s_dn`). A request counts as a control
   request by its normalized path, and is recorded whatever its outcome:
   requests denied by role (403) or by a failed client-certificate check (400)
-  are included.
-* **All requests** — the full NGINX access log (`combined` format, control and
-  data plane) in `<workdir>/audit/<job_name>.access.log`.
+  are included. The `request` field uses the method, normalized path and
+  protocol; it no longer includes the raw target or its query string.
+* **All requests** — the pilot NGINX access log remains in
+  `<workdir>/audit/<job_name>.access.log`, now as JSON lines. `traffic` is
+  `control`, `metrics` (replica or node scrapes), `inference` (other replica
+  routes), or `other`, based on the normalized path even for denied requests.
+  It records the NGINX request ID, downstream `status`, body byte count, total `request_time`,
+  and `upstream_status`, `upstream_connect_time`, `upstream_header_time`,
+  and `upstream_response_time`. It contains no request path, query, headers
+  or body. Neither access log records query strings or credentials.
 * **Replica scripts** — the rendered `serve.sh`, `pre-stop.sh` and
   `post-stop.sh` in `<workdir>/replicas/<name>/`. That directory is never
   removed, and replica names are unique per launch. If a name is nonetheless
@@ -164,6 +171,19 @@ These live under `workdir`, not the per-job tmpdir, so they outlive the allocati
 Joining them by DN and timestamp — with the gateway's
 `ConfigVersion.applied_by` — attributes a start to its caller and script; the
 source address alone cannot, because every allowed host presents a CA-signed cert.
+
+Timings are in seconds, with millisecond resolution. Upstream values are
+strings: an empty string means no upstream, `-` means no reading on an
+attempt, and NGINX may separate multiple attempts with commas or colons.
+Do not treat missing readings as zero or flatten retries into one duration.
+Upstream header time ends when NGINX receives the upstream HTTP
+headers; it is not time to first token. Total request time is observed when
+the request ends; an open stream has no completed log record yet. See
+[NGINX upstream variables](https://nginx.org/en/docs/http/ngx_http_upstream_module.html#variables).
+
+The existing [log shipping pipeline](../deployment/log-shipping.md) reads
+gateway VM logs, not these pilot filesystem logs. This change does not add
+aggregate status rates, latency metrics, or a listener.
 
 ### Service discovery
 
