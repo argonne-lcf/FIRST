@@ -220,6 +220,7 @@ services:
       - gateway
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ${FIRST_PROMETHEUS_SCRAPE_DIR:-./prometheus-scrape.d}:/etc/prometheus/scrape.d:ro
       - ./prometheus-web.yml:/etc/prometheus/web.yml:ro
       - ../pki/upstream:/run/secrets/upstream:ro
     secrets:

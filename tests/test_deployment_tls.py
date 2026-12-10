@@ -34,3 +34,12 @@ def test_prometheus_serves_https_with_tls13_minimum() -> None:
     assert compose["secrets"]["prometheus_key"]["file"] == (
         "../pki/first-prometheus.key"
     )
+
+
+def test_prometheus_optional_site_scrapes_are_unconfigured_by_default() -> None:
+    prometheus = _config("deploy", "prometheus.yml")
+    assert prometheus["scrape_config_files"] == ["/etc/prometheus/scrape.d/*.yml"]
+    assert "pilot-node-tara" not in {
+        job["job_name"] for job in prometheus["scrape_configs"]
+    }
+    assert not list((ROOT / "deploy" / "prometheus-scrape.d").glob("*.yml"))

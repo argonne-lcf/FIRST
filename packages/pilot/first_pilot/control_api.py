@@ -2,6 +2,7 @@ import logging
 import socket
 import threading
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, AsyncGenerator, cast
@@ -23,10 +24,12 @@ from .admission import admit_nodes
 from .host_commands import resolve_interface_ips
 from .nginx_manager import (
     NginxManager,
+    NodeMonitorProxy,
     ReplicaUpstream,
     check_server_cert_expiry,
     check_server_cert_name,
 )
+from .node_monitor import NodeMonitor
 from .replica_manager import ReplicaManager
 
 logger = logging.getLogger(__name__)
@@ -43,6 +46,32 @@ class _PilotManager:
         # Serializes snapshot + reload so a concurrent start/stop cannot apply
         # an older replica set after a newer one.
         self._nginx_lock = threading.Lock()
+        self._stopping = False
+        self.node_monitor: NodeMonitor | None = None
+        opt = config.node_monitor
+        if opt is not None:
+            head_ip = None
+            if (
+                opt.interface in config.network_interfaces
+                and opt.port != config.external_port
+            ):
+                try:
+                    head_ip = resolve_interface_ips([opt.interface])[0]
+                except RuntimeError:
+                    pass  # Monitoring does not change admission or readiness.
+            if head_ip is not None:
+                self.node_monitor = NodeMonitor(
+                    opt,
+                    self.replica_manager.node_hostnames,
+                    config.gpu_discovery,
+                    head_ip,
+                    config.workdir,
+                    partial(
+                        self._install_monitor_routes, head_ip=head_ip, port=opt.port
+                    ),
+                )
+            else:
+                logger.warning("Optional node monitor: interface or port not usable")
         self._endpoint = AddressInfo(
             hostname=socket.gethostname(),
             ip=interface_ips[0],
@@ -58,18 +87,38 @@ class _PilotManager:
         self.replica_manager.start_inventory_refresh()
         readyfile.write_text(self._endpoint.model_dump_json())
         logger.info("readyfile written: %s", readyfile)
+        if self.node_monitor is not None:
+            self.node_monitor.start()
 
     def stop(self) -> None:
-        self.nginx.stop()
+        with self._nginx_lock:
+            self._stopping = True
+            self.nginx.stop()
+        if self.node_monitor is not None:
+            self.node_monitor.stop()
         self.replica_manager.stop_all()
 
     def _reload_nginx(self) -> None:
         with self._nginx_lock:
-            upstreams = [
-                ReplicaUpstream(name=r.name, uds=r.uds, paths=r.proxy_paths)
-                for r in self.replica_manager.get_replicas()
-            ]
-            self.nginx.reload(upstreams)
+            self.nginx.reload(self._replica_upstreams())
+
+    def _replica_upstreams(self) -> list[ReplicaUpstream]:
+        return [
+            ReplicaUpstream(name=r.name, uds=r.uds, paths=r.proxy_paths)
+            for r in self.replica_manager.get_replicas()
+        ]
+
+    def _install_monitor_routes(
+        self, addresses: tuple[str, ...], token: str, *, head_ip: str, port: int
+    ) -> None:
+        with self._nginx_lock:
+            if not self._stopping and self.node_monitor is not None:
+                self.nginx.reload(
+                    self._replica_upstreams(),
+                    NodeMonitorProxy(
+                        self.node_monitor.incarnation, addresses, head_ip, port, token
+                    ),
+                )
 
     def _replica_url(self, name: str) -> str:
         return f"{self._endpoint.base_url}/replicas/{name}/"
@@ -125,6 +174,9 @@ class _PilotManager:
         return PilotJobStatus(
             resources=self.replica_manager.get_resources(),
             replicas=replica_statuses,
+            node_monitor_incarnation=self.node_monitor.incarnation
+            if self.node_monitor
+            else None,
         )
 
     def get_replica_logs(self, replica_name: str) -> str:

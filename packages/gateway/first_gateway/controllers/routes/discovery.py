@@ -1,9 +1,14 @@
 from urllib.parse import urlsplit
 
+import sqlalchemy as sa
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from ...apiserver.dependencies import AppState
+from first_common.schema.base_scheduler import SchedulerJobState
+from first_common.schema.types import HealthCheckResult
+
+from ...apiserver.dependencies import AppState, DbSession, RedisRepo
+from ...database.models import PilotJob
 from ...database.redis.router_config import RouterConfig
 
 router = APIRouter(prefix="/discovery/v1")
@@ -80,3 +85,68 @@ async def prometheus_service_discovery(
                 )
 
     return targets
+
+
+@router.get(
+    "/prometheus/pilot-nodes",
+    response_model=list[PrometheusTarget],
+    include_in_schema=False,
+)
+async def prometheus_pilot_node_discovery(
+    sess: DbSession,
+    repo: RedisRepo,
+    pilot_cluster: str,
+) -> list[PrometheusTarget]:
+    """List monitor targets for live allocations, irrespective of replica state."""
+    jobs = list(
+        await sess.scalars(
+            sa.select(PilotJob)
+            .where(
+                PilotJob.cluster_name == pilot_cluster,
+                PilotJob.scheduler_state == SchedulerJobState.running.value,
+                PilotJob.manager_health == HealthCheckResult.healthy.value,
+                PilotJob.manager_url.is_not(None),
+                PilotJob.scheduled_deletion_at.is_(None),
+                PilotJob.deleted_at.is_(None),
+            )
+            .order_by(PilotJob.uid)
+        )
+    )
+    if not jobs:
+        return []
+    runtimes = await repo.get_pilot_job_runtimes([job.uid for job in jobs])
+    by_host: dict[str, PrometheusTarget | None] = {}
+    for job, runtime in zip(jobs, runtimes, strict=True):
+        if runtime is None or not job.manager_url:
+            continue
+        incarnation = runtime.node_monitor_incarnation
+        if incarnation is None:
+            continue  # Older or unconfigured pilot.
+        url = urlsplit(job.manager_url)
+        if url.scheme != "https" or not url.hostname or url.username is not None:
+            continue
+        # Use the allocation inventory order, which is also NGINX's route
+        # rank order. An exporter failure appears as a failed scrape, not a
+        # target silently disappearing from a still-healthy pilot.
+        for rank, node in enumerate(runtime.resources.hosts):
+            host = node.hostname.strip().lower().split(".", 1)[0]
+            if not host:
+                continue
+            if host in by_host:
+                # A physical host cannot be attributed to either pilot when
+                # their claims conflict. Suppress all such targets.
+                by_host[host] = None
+                continue
+            by_host[host] = PrometheusTarget(
+                targets=[url.netloc],
+                labels={
+                    "__scheme__": "https",
+                    "__metrics_path__": f"/node-metrics/{incarnation}/{rank}/metrics",
+                    "exporter_type": "node",
+                    "cluster": pilot_cluster,
+                    "pilot_job": job.name,
+                    "node": host,
+                    "instance": f"{pilot_cluster}/{job.uid}/{incarnation}/{host}",
+                },
+            )
+    return [target for target in by_host.values() if target is not None]

@@ -21,6 +21,7 @@ from .types import (
     GpuDiscovery,
     IpAllowlist,
     NodeAdmission,
+    NodeMonitorConfig,
     ReplicaState,
     ResolvedLaunchSpec,
     SSHDiscovery,
@@ -32,6 +33,7 @@ PILOT_SERVER_CN = "first-pilot"
 PILOT_SERVER_DOMAIN = "first-pilot.internal"
 # Pilot cluster names become a DNS label in pilot_server_name.
 PILOT_CLUSTER_NAME_PATTERN = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+NODE_MONITOR_INCARNATION_PATTERN = r"^[0-9a-f]{32}$"
 
 
 def pilot_server_name(cluster_name: str) -> str:
@@ -61,6 +63,7 @@ _JOB_ENV_OVERRIDE_FIELDS = frozenset(
         "node_file_env",
         "gpu_discovery",
         "node_admission",
+        "node_monitor",
         "queue",
         "account",
         "num_nodes",
@@ -195,6 +198,11 @@ class PilotJobStatus(BaseModel):
 
     resources: PilotResources
     replicas: list[ReplicaInfo]
+    node_monitor_incarnation: str | None = Field(
+        None,
+        pattern=NODE_MONITOR_INCARNATION_PATTERN,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class PilotRuntimeConfig(BaseSettings):
@@ -220,6 +228,7 @@ class PilotRuntimeConfig(BaseSettings):
     node_file_env: str
     gpu_discovery: GpuDiscovery = Field(default_factory=SSHDiscovery)
     node_admission: NodeAdmission = Field(default_factory=NodeAdmission)
+    node_monitor: NodeMonitorConfig | None = None
     # The pilot job's own queue and account, reused for quarantine jobs.
     queue: str
     account: str
@@ -283,9 +292,14 @@ class PilotRuntimeConfig(BaseSettings):
         if not isinstance(config_raw, dict):
             raise ValueError("pilot runtime config must be a YAML mapping")
 
+        source = EnvSettingsSource(cls)
         env_raw = {
             name: value
-            for name, value in EnvSettingsSource(cls)().items()
+            for name, value in source().items()
             if name in _JOB_ENV_OVERRIDE_FIELDS
         }
+        # EnvSettingsSource drops JSON null for optional complex settings.
+        # Do not let an old staged YAML value re-enable a disabled monitor.
+        if source.env_vars.get("pilot_node_monitor") == "null":
+            env_raw["node_monitor"] = None
         return cls.model_validate({**config_raw, **env_raw})

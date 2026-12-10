@@ -106,7 +106,7 @@ class Keys:
 
     @staticmethod
     def pilot_job_resources(uid: int) -> str:
-        """JSON Blob of serialized PilotResources"""
+        """JSON blob of PilotJobRuntime."""
         return f"pilot_job:{uid}:resources"
 
     @staticmethod

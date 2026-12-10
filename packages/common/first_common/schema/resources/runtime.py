@@ -9,9 +9,9 @@ needed.
 from datetime import datetime
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from ..pilot import PilotResources
+from ..pilot import NODE_MONITOR_INCARNATION_PATTERN, PilotResources
 
 Severity = Literal["info", "warn", "crit"]
 AlertGroup = Literal[
@@ -56,6 +56,11 @@ class AutoscalerModelRuntime(BaseModel):
 
 class PilotJobRuntime(BaseModel):
     resources: PilotResources = PilotResources(hosts=[])
+    node_monitor_incarnation: str | None = Field(
+        None,
+        pattern=NODE_MONITOR_INCARNATION_PATTERN,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class StagedTransition(BaseModel):

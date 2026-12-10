@@ -10,6 +10,7 @@ the pilot uses POSIX process groups + SIGTERM.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import socket
@@ -39,6 +40,7 @@ from first_common.schema.resources.read import PilotJob
 from first_common.schema.types import (
     HealthCheckParams,
     HealthCheckResult,
+    NodeMonitorConfig,
     PilotConfig,
     ReplicaState,
     ResolvedLaunchSpec,
@@ -453,7 +455,97 @@ _AUTHZ_MATRIX = [
     ("unknown", "GET", "/control/logs/r0", DENIED),
     ("unknown", "POST", "/replicas/r0/v1/chat/completions", DENIED),
     ("unknown", "GET", "/replicas/r0/metrics", DENIED),
+    # A metrics role passes authorization but an unknown incarnation has no route.
+    ("metrics", "GET", f"/node-metrics/{'a' * 32}/0/metrics", NOT_EXPOSED),
+    ("metrics", "POST", f"/node-metrics/{'a' * 32}/0/metrics", DENIED),
+    ("metrics", "GET", f"/node-metrics/{'a' * 32}/00/metrics", DENIED),
+    ("router", "GET", f"/node-metrics/{'a' * 32}/0/metrics", DENIED),
+    ("control", "GET", f"/node-metrics/{'a' * 32}/0/metrics", DENIED),
+    ("control", "GET", f"/control//node-metrics/{'a' * 32}/0/metrics", DENIED),
+    ("unknown", "GET", f"/node-metrics/{'a' * 32}/0/metrics", DENIED),
 ]
+
+
+async def test_idle_pilot_proxies_node_metrics_and_retains_failed_target(
+    submitter: PilotSubmitter,
+    scheduler: LocalSchedulerAdapter,
+    pilot_pki: PilotPKI,
+    workdir: Path,
+) -> None:
+    sampler = workdir / "sampler"
+    sampler.write_text(
+        f"#!{sys.executable}\n"
+        """\
+import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+p = argparse.ArgumentParser()
+p.add_argument("--interface")
+p.add_argument("--port", type=int)
+p.add_argument("--head-ip")
+p.add_argument("--token-file", type=Path)
+a = p.parse_args()
+token = a.token_file.read_text().strip()
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        good = (self.path == "/metrics"
+                and self.client_address[0] == a.head_ip
+                and self.headers.get("X-First-Node-Monitor-Token") == token
+                and self.headers.get("X-Client-Injected") is None
+                and self.headers.get("Content-Length") is None)
+        self.send_response(200 if good else 403)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.end_headers()
+        if good:
+            self.wfile.write(b"test_node_counter 3\\n")
+
+with HTTPServer((a.head_ip, a.port), Handler) as server:
+    server.timeout = 0.1
+    while not Path(__file__).with_name("stop-sampler").exists():
+        server.handle_request()
+"""
+    )
+    sampler.chmod(0o700)
+    submitter.pilot_config.node_monitor = NodeMonitorConfig(
+        executable=sampler,
+        sha256=hashlib.sha256(sampler.read_bytes()).hexdigest(),
+        interface="lo",
+        port=_free_port_window(),
+    )
+    addr = await _submit_and_wait_ready(submitter, scheduler, "nmetrics")
+    async with _control_client(pilot_pki, _control_base_url(addr)) as control:
+        status = PilotJobStatus.model_validate((await control.get("status")).json())
+    assert status.node_monitor_incarnation is not None
+    assert not status.replicas
+    context = pilot_pki.client_context(pilot_pki.clients[PilotClientRole.metrics])
+    route = f"/node-metrics/{status.node_monitor_incarnation}/0/metrics"
+    async with httpx.AsyncClient(verify=context, base_url=addr.base_url) as metrics:
+        async with asyncio.timeout(10):
+            while True:
+                response = await metrics.request(
+                    "GET",
+                    route + "?ignored=query",
+                    headers={
+                        "X-First-Node-Monitor-Token": "not-the-pilot-token",
+                        "X-Client-Injected": "not-forwarded",
+                    },
+                    content=b"not-forwarded",
+                )
+                if response.status_code not in (404, 502):
+                    break
+                await asyncio.sleep(0.05)
+        (workdir / "stop-sampler").touch()
+        async with asyncio.timeout(10):
+            while (await metrics.get(route)).status_code != 502:
+                await asyncio.sleep(0.05)
+    async with _control_client(pilot_pki, _control_base_url(addr)) as control:
+        after = PilotJobStatus.model_validate((await control.get("status")).json())
+        assert after.node_monitor_incarnation == status.node_monitor_incarnation
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
+    assert response.text == "test_node_counter 3\n"
 
 
 async def test_authorization_matrix(
@@ -468,8 +560,16 @@ async def test_authorization_matrix(
 
     One pilot and replica serve the whole matrix; each row is a subtest.
     """
+    submitter.pilot_config.node_monitor = NodeMonitorConfig(
+        executable=workdir / "missing-sampler",
+        sha256="0" * 64,
+        interface="lo",
+        port=_free_port_window(),
+    )
     addr = await _submit_and_wait_ready(submitter, scheduler, "gamma")
     async with _control_client(pilot_pki, _control_base_url(addr)) as control:
+        status = PilotJobStatus.model_validate((await control.get("status")).json())
+        assert status.node_monitor_incarnation is not None
         await _start_mock_replica(control, "r0")
 
     base_url = f"https://127.0.0.1:{addr.external_port}"
@@ -520,6 +620,15 @@ async def test_authorization_matrix(
             headers=canary_headers,
         )
         assert response.status_code == 200
+
+        # The enabled monitor's binary is absent. It can neither keep the pilot
+        # offline nor return successful zero/stale samples for the assigned node.
+        unavailable = await send(
+            "metrics",
+            "GET",
+            f"/node-metrics/{status.node_monitor_incarnation}/0/metrics",
+        )
+        assert unavailable.status_code == 404
     finally:
         for client in clients.values():
             await client.aclose()
@@ -583,11 +692,11 @@ async def test_authorization_matrix(
             assert row["request_time"] >= 0
             for phase in ("connect", "header", "response"):
                 assert re.fullmatch(r"\d+\.\d{3}", row[f"upstream_{phase}_time"])
-        denied = next(
+        denied_log = next(
             r for r in records if r["traffic"] == "control" and r["status"] == 403
         )
         assert all(
-            denied[k] == ""
+            denied_log[k] == ""
             for k in (
                 "upstream_status",
                 "upstream_connect_time",

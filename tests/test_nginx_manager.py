@@ -1,6 +1,7 @@
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Network
 from pathlib import Path
@@ -17,8 +18,10 @@ from first_common.schema.pilot import (
     PilotRuntimeConfig,
     ReplicaStartRequest,
 )
+from first_common.schema.types import NodeMonitorConfig
 from first_pilot.nginx_manager import (
     NginxManager,
+    NodeMonitorProxy,
     ReplicaUpstream,
     check_server_cert_expiry,
 )
@@ -146,6 +149,7 @@ def test_rendered_config_authorizes_by_client_role(manager: NginxManager) -> Non
     ]
     assert '"~^router:GET:/control/logs/" 1;' in policy
     assert "default 0;" in policy
+    assert "/node-metrics/" not in rendered
 
     # The deny sits at server level, ahead of every location.
     server = rendered.split("server {", 1)[1]
@@ -267,14 +271,33 @@ def test_replica_start_request_rejects_unsafe_endpoint(path: str) -> None:
             _replica_request(prometheus_metrics_path=path)
 
 
+def _monitor_proxy(
+    config: PilotRuntimeConfig, addresses: tuple[str, ...]
+) -> NodeMonitorProxy:
+    config.node_monitor = NodeMonitorConfig(
+        executable=Path("/unused/sampler"),
+        sha256="0" * 64,
+        interface="hsn0",
+        port=20008,
+    )
+    config.num_nodes = len(addresses)
+    return NodeMonitorProxy("a" * 32, addresses, addresses[0], 20008, "b" * 64)
+
+
+@pytest.mark.parametrize("monitor", [False, True])
 @pytest.mark.skipif(shutil.which("nginx") is None, reason="nginx not installed")
-def test_rendered_config_passes_nginx_syntax_check(tmp_path: Path) -> None:
+def test_rendered_config_passes_nginx_syntax_check(
+    tmp_path: Path, monitor: bool
+) -> None:
     # `nginx -t` binds each listen address, so it must be local.
-    manager = NginxManager(_runtime_config(tmp_path), tmp_path / "nginx", [])
+    config = _runtime_config(tmp_path)
+    proxy = _monitor_proxy(config, ("127.0.0.1", "192.0.2.2")) if monitor else None
+    manager = NginxManager(config, tmp_path / "nginx", [])
     conf = manager.tmpdir / "check.conf"
     conf.write_text(
         manager.render_config(
-            [ReplicaUpstream("m", "/tmp/m.sock", ("/v1/chat/completions", "/metrics"))]
+            [ReplicaUpstream("m", "/tmp/m.sock", ("/v1/chat/completions", "/metrics"))],
+            proxy,
         )
     )
     result = subprocess.run(
@@ -290,6 +313,45 @@ def test_rendered_config_passes_nginx_syntax_check(tmp_path: Path) -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_monitor_route_preserves_pilot_tls_and_ip_policy(tmp_path: Path) -> None:
+    config = _runtime_config(tmp_path)
+    proxy = _monitor_proxy(config, ("192.0.2.1", "192.0.2.2"))
+    manager = NginxManager(config, tmp_path / "nginx", ["192.0.2.1"])
+    rendered = manager.render_config([], proxy)
+    policy = rendered.split('map "$role:$request_method:$uri" $authorized', 1)[1].split(
+        "upstream control_api", 1
+    )[0]
+    assert "^metrics:GET:/node-metrics/" in policy
+    assert policy.index(":/control/node-metrics") < policy.index("^control:")
+    assert policy.index(":/node-metrics(?:/|$)") < policy.index("^control:")
+    route = _block(rendered, f"location = /node-metrics/{proxy.incarnation}/1/metrics")
+    assert "allow 192.0.2.10/32;" in route
+    assert "ssl_verify_client on;" in rendered
+    assert "proxy_bind 192.0.2.1;" in route
+    assert "proxy_pass http://192.0.2.2:20008/metrics;" in route
+    assert "proxy_pass_request_headers off;" in route
+    assert "proxy_pass_request_body off;" in route
+    assert (manager.config_path.stat().st_mode & 0o777) == 0o600
+
+
+def test_monitor_proxy_rejects_unverified_or_unsafe_route_inputs(
+    tmp_path: Path,
+) -> None:
+    config = _runtime_config(tmp_path)
+    proxy = _monitor_proxy(config, ("192.0.2.1", "192.0.2.2"))
+    manager = NginxManager(config, tmp_path / "nginx", ["192.0.2.1"])
+    for invalid in (
+        replace(proxy, addresses=("192.0.2.1", "192.0.2.2; location /")),
+        replace(proxy, addresses=("192.0.2.1", "192.0.2.1")),
+        replace(proxy, addresses=("192.0.2.1", "0.0.0.0")),
+        replace(proxy, head_ip="192.0.2.2"),
+        replace(proxy, port=20005),
+        replace(proxy, token="$http_authorization"),
+    ):
+        with pytest.raises(ValueError):
+            manager.render_config([], invalid)
 
 
 UNSAFE_REPLICA_NAMES = [

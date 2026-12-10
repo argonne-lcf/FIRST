@@ -331,9 +331,13 @@ class PilotReplicaObserver(Worker):
                 )
                 logger.info(f"Recorded PilotJob {job.name!r} resources on startup")
 
-        # Update in Redis unconditionally (tracking GPU metrics continuously)
+        # Monitor route identity travels with the ordinary runtime inventory.
         await self.client_state.redis_repo.set_pilot_job_runtime(
-            job.uid, PilotJobRuntime(resources=status.resources)
+            job.uid,
+            PilotJobRuntime(
+                resources=status.resources,
+                node_monitor_incarnation=status.node_monitor_incarnation,
+            ),
         )
 
         # If a job only has draining replicas, consider it idle so qdel can

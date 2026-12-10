@@ -1203,6 +1203,30 @@ export type NodeAdmission = {
 };
 
 /**
+ * NodeMonitorConfig
+ *
+ * Optional site-published node exporter and its job-private endpoint.
+ */
+export type NodeMonitorConfig = {
+  /**
+   * Executable
+   */
+  executable: string;
+  /**
+   * Sha256
+   */
+  sha256: string;
+  /**
+   * Port
+   */
+  port: number;
+  /**
+   * Interface
+   */
+  interface: string;
+};
+
+/**
  * OverloadPolicy
  *
  * Retry-After parameters for overloaded models.
@@ -1331,6 +1355,7 @@ export type PilotConfig = {
         method: "pals";
       } & PalsDiscovery);
   node_admission?: NodeAdmission;
+  node_monitor?: NodeMonitorConfig | null;
   /**
    * Submit Script Preamble
    */
@@ -1684,6 +1709,10 @@ export type PilotJobFailure = {
  */
 export type PilotJobRuntime = {
   resources?: PilotResources;
+  /**
+   * Node Monitor Incarnation
+   */
+  node_monitor_incarnation?: string | null;
 };
 
 /**

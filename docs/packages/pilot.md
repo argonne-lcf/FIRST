@@ -80,10 +80,11 @@ See the [Certificate Manager](certmanager.md) runbook for issuing and renewal.
 
 Boots a private `nginx` master from a rendered config in a per-job tmpdir,
 exposes `external_port` over TLS, and `SIGHUP`-reloads when the set of
-replicas changes. Two location classes:
+replicas changes. The main location classes are:
 
-* `/control` → control plane API (`127.0.0.1:external_port + 1`)
-* `/replicas/{name}/` → that replica's local port (`external_port + 2 + i`)
+* `/control/` → private control API Unix socket
+* `/replicas/{name}/` → that replica's private Unix socket
+* `/node-metrics/<incarnation>/<rank>/metrics` → cached node metrics (only when configured)
 
 NGINX is also what enforces the IP allowlist, the mTLS client-cert
 requirement (`ssl_verify_client on`), and per-role authorization. A `map` on
@@ -93,15 +94,45 @@ requirement (`ssl_verify_client on`), and per-role authorization. A `map` on
 
 | Client CN | Role | Permitted |
 |---|---|---|
-| `first-control` | control | All paths |
+| `first-control` | control | Control and replica paths; not the node-metrics namespace |
 | `first-router` | router | `/replicas/…`; `GET /control/logs/…` |
-| `first-metrics` | metrics | `GET /replicas/…/metrics` only |
+| `first-metrics` | metrics | `GET /replicas/…/metrics` and configured `GET /node-metrics/…/metrics` |
 | anything else | none | Nothing (403) |
 
 Matching uses the normalized `$uri`. The metrics role can only scrape a path
 ending in `/metrics`, so `PilotDeploymentSpec` rejects any other
 `prometheus_metrics_path`. See the
 [F-01 response](../security/control-plane-mtls-response.md) for rationale.
+
+### Optional node monitoring
+
+An absent `pilot_system.node_monitor` leaves monitoring off. An opt-in pins
+an absolute exporter executable and SHA-256, a pilot network interface, and
+a site-approved job-private port. After ordinary readiness, the pilot resolves
+one actual interface IPv4 address per allocated physical node using the
+existing host-launch path. It starts one HTTP exporter per node: locally on a
+single node, or in one job-local PALS application on a multinode allocation.
+There is no automatic restart.
+
+The exporter receives `--interface`, `--port`, `--head-ip`, and `--token-file`.
+It must bind only that interface, accept the allocated head's source IPv4,
+and require the job-private `X-First-Node-Monitor-Token` header. The pilot
+delivers the capability in an owner-only file and does not pass it as an
+argument or expose it in status. The head's existing NGINX mTLS endpoint
+accepts only a metrics-role GET at the exact incarnation/rank path and
+proxies it to the checked numeric node endpoint's `/metrics`. It does not
+forward client headers, query parameters, or a request body. The exporter
+owns background sampling, freshness, and the latest snapshot. A scrape does
+not launch a collector or PALS. Failure does not gate model traffic.
+
+The controller's private `/discovery/v1/prometheus/pilot-nodes` endpoint
+includes allocated nodes on healthy idle or serving monitoring-enabled
+pilots. A failed exporter stays discoverable so Prometheus reports `up=0`;
+a live exporter reports stale or unavailable samples separately. The
+incarnation prevents stale targets from scraping a replacement allocation on
+the same address. Mount an environment-specific scrape file under
+`/etc/prometheus/scrape.d/` if needed; the default directory is empty. Node
+targets are separate from model `/metrics` discovery.
 
 ### Replica manager — `replica_manager.py`
 

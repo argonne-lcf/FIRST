@@ -121,6 +121,7 @@ export type {
   ModelSummaryWritable,
   MtlsClientConfig,
   NodeAdmission,
+  NodeMonitorConfig,
   OverloadPolicy,
   PalsDiscovery,
   PilotConfig,
