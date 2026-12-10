@@ -19,6 +19,7 @@ dependencies = [
     "globus-sdk",
     "fastapi",
     "httpx[socks]",
+    "PyJWT",
     "PySocks",
     "psycopg[binary]",
     "pydantic",
