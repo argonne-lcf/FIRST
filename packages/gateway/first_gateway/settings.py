@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncGenerator, Self
 
+import jwt
 from globus_compute_sdk import Client as ComputeClient
 from globus_sdk import ClientApp, ConfidentialAppAuthClient
 from httpx import AsyncClient, Timeout
@@ -40,6 +41,7 @@ class ClientState:
     db_engine: AsyncEngine
     db_sessionmaker: async_sessionmaker[AsyncSession]
     auth_client: ConfidentialAppAuthClient
+    amsc_jwks_client: jwt.PyJWKClient | None
     # Cluster credentials: only controller-manager holds them (the gateway
     # refuses to start with them, see apiserver/api.py).
     compute_client: ComputeClient | None
@@ -99,6 +101,13 @@ class GlobusAuthSettings(BaseSettings):
                 if not domain in self.authorized_groups_per_idp
             ]
             return ", ".join(domains_string) + ", or providers with approved projects"
+
+
+class AmscAuthSettings(BaseSettings):
+    jwks_url: str
+    userinfo_url: str
+    audience: str
+    issuer: str
 
 
 class KeycloakSettings(BaseSettings):
@@ -185,6 +194,7 @@ class Settings(BaseSettings):
     loop_watchdog_timeout: float = 40.0
 
     globus: GlobusAuthSettings
+    amsc: AmscAuthSettings | None = None
     data_staging_globus_collection_id: str = ""
     # Transfer-only confidential client with access-manager on the staging
     # collection (gateway only). Unset: the staging route returns 503.
@@ -258,6 +268,11 @@ class Settings(BaseSettings):
                 redis_pubsub=RedisPubSub(redis),
                 auth_client=ConfidentialAppAuthClient(
                     self.globus.app_id, self.globus.app_secret.get_secret_value()
+                ),
+                amsc_jwks_client=(
+                    jwt.PyJWKClient(self.amsc.jwks_url)
+                    if self.amsc is not None
+                    else None
                 ),
                 compute_client=self._build_compute_client(),
                 keycloak_clients={

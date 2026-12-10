@@ -1,10 +1,13 @@
 import asyncio
 import hashlib
+import json
 import logging
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 import globus_sdk
+import httpx
+import jwt
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel
 
@@ -26,6 +29,16 @@ class _AccessGroupLike(Protocol):
     allowed_domains: list[str]
 
 
+class TokenAuthenticator(Protocol):
+    """A non-default token type, positively identified by supports()."""
+
+    def supports(self, bearer_token: str) -> bool: ...
+
+    async def validate_access_token(
+        self, token: HTTPAuthorizationCredentials
+    ) -> UserAuthEvent: ...
+
+
 class TokenIntrospectionResult(BaseModel):
     token_data: GlobusActiveIntrospectResponse | None
     user_groups: list[str]
@@ -43,7 +56,7 @@ class GlobusAuthService:
         Introspect a token with policies, collect group memberships, and return the response.
         Uses Redis cache for multi-worker support.
         """
-        token_hash = hashlib.sha256(bearer_token.encode()).hexdigest()
+        token_hash = hashlib.sha256(f"globus:{bearer_token}".encode()).hexdigest()
 
         cached_result = await self.repo.get_cached_token(token_hash)
         if cached_result is not None:
@@ -379,6 +392,131 @@ class GlobusAuthService:
         # Return valid token response
         log.debug(f"{user.name} requesting {introspection.token_data['scope']}")
         return user
+
+
+class AmSCAuthService:
+    def __init__(self, client_state: ClientState) -> None:
+        cfg = client_state.settings.amsc
+        jwks_client = client_state.amsc_jwks_client
+        assert cfg is not None and jwks_client is not None
+        self.cfg = cfg
+        self.jwks_client = jwks_client
+        self.repo = client_state.redis_repo
+
+    def supports(self, bearer_token: str) -> bool:
+        # AmSC tokens are JWTs; route by issuer without verifying the signature.
+        try:
+            claims = jwt.decode(bearer_token, options={"verify_signature": False})
+        except Exception:
+            return False
+        return claims.get("iss") == self.cfg.issuer
+
+    async def validate_access_token(
+        self, token: HTTPAuthorizationCredentials
+    ) -> UserAuthEvent:
+        """
+        Verify the AmSC JWT and recover the user identity from the userinfo
+        endpoint.  Caches results in Redis like Globus introspection.
+
+        Raises Unauthorized otherwise.
+        """
+        bearer_token = token.credentials
+        token_hash = hashlib.sha256(f"amsc:{bearer_token}".encode()).hexdigest()
+
+        cached_result = await self.repo.get_cached_token(token_hash)
+        if cached_result is not None:
+            cached = json.loads(cached_result)
+            if "error" in cached:
+                raise Unauthorized(f"AmSC token validation: {cached['error']}")
+            return UserAuthEvent.model_validate_json(cached_result)
+
+        try:
+            claims = await self._verify_jwt(bearer_token)
+            user = await self._get_user(bearer_token, claims)
+        except Unauthorized as e:
+            # Introspection error!  60 seconds cooldown period before retrying.
+            # NX: never replace a valid result cached by a concurrent request.
+            await self.repo.set_cached_token(
+                token_hash, json.dumps({"error": str(e)}), ttl=60, nx=True
+            )
+            raise
+
+        seconds_until_expiration = claims["exp"] - int(time.time())
+        ttl = min(600, seconds_until_expiration)
+        await self.repo.set_cached_token(token_hash, user.model_dump_json(), ttl=ttl)
+        return user
+
+    async def _verify_jwt(self, bearer_token: str) -> dict[str, Any]:
+        try:
+            signing_key = await asyncio.to_thread(
+                self.jwks_client.get_signing_key_from_jwt, bearer_token
+            )
+            return jwt.decode(
+                bearer_token,
+                signing_key.key,
+                algorithms=["RS256"],
+                audience=self.cfg.audience,
+                issuer=self.cfg.issuer,
+                leeway=30,
+                options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+            )
+        except jwt.PyJWTError as e:
+            raise Unauthorized(f"AmSC token rejected: {e}")
+
+    async def _get_user(
+        self, bearer_token: str, claims: dict[str, Any]
+    ) -> UserAuthEvent:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    self.cfg.userinfo_url,
+                    headers={"Authorization": f"Bearer {bearer_token}"},
+                )
+            resp.raise_for_status()
+            userinfo = resp.json()
+        except Exception as e:
+            raise Unauthorized(f"Could not fetch AmSC userinfo. {e}")
+
+        username = userinfo.get("preferred_username") or userinfo.get("email") or ""
+        if not username or "<" in username or ">" in username:
+            raise Unauthorized("AmSC username could not be recovered.")
+
+        return UserAuthEvent(
+            id=str(claims["sub"]),
+            name=userinfo.get("name") or "",
+            username=username,
+            user_group_uuids=list(userinfo.get("groups", [])),
+            idp_id=self.cfg.issuer,
+            idp_name=self.cfg.issuer,
+            auth_service=AuthService.AMSC.value,
+        )
+
+
+class AuthDispatcher:
+    def __init__(self, client_state: ClientState) -> None:
+        # Non-default token types get registered here when configured.
+        self.authenticators: list[TokenAuthenticator] = []
+        if client_state.settings.amsc is not None:
+            self.authenticators.append(AmSCAuthService(client_state))
+        # Globus is the mandatory default: any token no authenticator
+        # recognizes goes to it, and its introspection rejects invalid tokens.
+        self.default = GlobusAuthService(client_state)
+
+    async def validate_access_token(
+        self, token: HTTPAuthorizationCredentials
+    ) -> UserAuthEvent:
+        """
+        Route the token to the authenticator that recognizes it, falling back
+        to Globus, and validate it.  Raises Unauthorized if validation fails.
+        """
+        if token.scheme != "Bearer":
+            raise Unauthorized("Authorization type should be Bearer.")
+
+        for authenticator in self.authenticators:
+            if authenticator.supports(token.credentials):
+                return await authenticator.validate_access_token(token)
+
+        return await self.default.validate_access_token(token)
 
 
 def user_can_access_group(user: UserAuthEvent, access_group: _AccessGroupLike) -> bool:

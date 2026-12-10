@@ -25,6 +25,8 @@ services:
         required: true
     volumes:
       - prompt-records-dev:/app/prompt-records
+    deploy:
+      replicas: 1
 
   controller-manager:
     env_file: *dev-env

@@ -47,8 +47,9 @@ one object that every downstream layer is given.
    for structured logging, and times the handler.
 3. FastAPI dependency tree resolves: `get_state` exposes `ClientState`;
    `get_session` yields a per-request `AsyncSession` (commit-as-you-go);
-   `get_auth_user` runs `GlobusAuthService.validate_access_token` (Redis-
-   cached introspection + group/policy/IdP checks); `get_admin_user`
+   `get_auth_user` runs `AuthDispatcher.validate_access_token`, which routes
+   the token to a recognized authenticator (e.g. AmSC), defaulting to Globus
+   (Redis-cached introspection + group/policy/IdP checks); `get_admin_user`
    layers the admin-group check on top.
 4. The route handler runs. `FirstError` / `TaskPending` / uncaught
    exceptions are normalized into JSON envelopes by app-level handlers.

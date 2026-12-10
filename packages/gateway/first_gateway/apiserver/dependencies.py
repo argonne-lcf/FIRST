@@ -15,7 +15,7 @@ from ..database.redis.pubsub import RedisPubSub as _RedisPubSub
 from ..database.redis.repo import RedisRepo as _RedisRepo
 from ..database.redis.router_config import RouterConfig as _RouterConfig
 from ..settings import ClientState
-from .auth import GlobusAuthService, enforce_permission
+from .auth import AuthDispatcher, enforce_permission
 from .context import get_request_id, get_request_summary, origin_ip_from_scope
 from .router_config_manager import RouterConfigManager
 
@@ -90,7 +90,7 @@ async def get_auth_user(
     if summary is not None:
         summary.auth_attempted = True
 
-    auth_svc = GlobusAuthService(state)
+    auth_svc = AuthDispatcher(state)
 
     try:
         user = await auth_svc.validate_access_token(token)
