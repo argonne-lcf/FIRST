@@ -231,8 +231,6 @@ services:
       - metrics
     read_only: true
     cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
     mem_limit: ${PROMETHEUS_MEM_LIMIT:-4g}
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -285,8 +283,6 @@ services:
     tmpfs:
       - /tmp
     cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
     restart: unless-stopped
     cpus: 1.0 # shares the VM with the gateway
     healthcheck:
@@ -319,8 +315,6 @@ services:
     networks:
       - gateway
     cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
     restart: unless-stopped
     cpus: 1.0 # shares the VM with the gateway
     logging: *logging

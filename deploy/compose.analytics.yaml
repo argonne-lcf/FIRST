@@ -13,8 +13,11 @@ services:
   prometheus-analytics-proxy:
     image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
     # nobody, like Prometheus: it serves Prometheus's own server identity, so
-    # it reads the same 0600 key owned by 65534 (docs/deployment/docker.md).
+    # it reads the same key, owned by 65534 or, as on the VMs, readable by
+    # group 900 (docs/deployment/docker.md).
     user: "65534:65534"
+    group_add:
+      - "900"
     # Straight to nginx: the image's entrypoint scripts try to rewrite config,
     # which the read-only root refuses.
     entrypoint: ["nginx", "-g", "daemon off;"]
@@ -33,8 +36,6 @@ services:
     tmpfs:
       - /tmp:uid=65534,gid=65534,mode=0700
     cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
     mem_limit: 128m
     networks:
       - metrics
