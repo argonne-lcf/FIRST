@@ -42,13 +42,33 @@ _conf_template_str = """
         uwsgi_temp_path {{nginx_tmpdir}}/uwsgi;
         scgi_temp_path {{nginx_tmpdir}}/scgi;
 
-        # access logs are retained after job shutdown
-        access_log {{access_log_path}} combined buffer=64k flush=5s;
+        # Classify the normalized route, including requests denied before proxying.
+        map $uri $proxy_traffic {
+            default other;
+            "~^{{control_path}}" control;
+            "~^/(?:node-metrics/|replicas/.+/metrics$)" metrics;
+            "~^/replicas/" inference;
+        }
+
+        # No request line, URI, headers or body in these retained timing logs.
+        # Upstream values may be absent or describe multiple attempts.
+        log_format pilot_proxy escape=json
+            '{"time":"$time_iso8601"'
+            ',"request_id":"$request_id"'
+            ',"traffic":"$proxy_traffic"'
+            ',"status":$status'
+            ',"body_bytes_sent":$body_bytes_sent'
+            ',"request_time":$request_time'
+            ',"upstream_status":"$upstream_status"'
+            ',"upstream_connect_time":"$upstream_connect_time"'
+            ',"upstream_header_time":"$upstream_header_time"'
+            ',"upstream_response_time":"$upstream_response_time"}';
+        access_log {{access_log_path}} pilot_proxy buffer=64k flush=5s;
 
         # Control-plane audit: one JSON line per request
-        map $uri $audit_control {
+        map $proxy_traffic $audit_control {
             default 0;
-            "~^{{control_path}}" 1;
+            control 1;
         }
         log_format control_audit escape=json
             '{"time":"$time_iso8601"'
@@ -56,7 +76,7 @@ _conf_template_str = """
             ',"remote_addr":"$remote_addr"'
             ',"client_dn":"$ssl_client_s_dn"'
             ',"client_verify":"$ssl_client_verify"'
-            ',"request":"$request"'
+            ',"request":"$request_method $uri $server_protocol"'
             ',"uri":"$uri"'
             ',"status":$status'
             ',"body_bytes_sent":$body_bytes_sent'
