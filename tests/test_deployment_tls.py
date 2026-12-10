@@ -44,6 +44,7 @@ def test_prometheus_optional_site_scrapes_are_unconfigured_by_default() -> None:
     }
     assert not list((ROOT / "deploy" / "prometheus-scrape.d").glob("*.yml"))
 
+
 OVERLAYS = [
     "compose.yaml",
     "compose.dev.yaml",
