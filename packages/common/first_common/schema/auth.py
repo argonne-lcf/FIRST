@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 class AuthService(str, Enum):
     GLOBUS = "globus"
+    AMSC = "amsc"
 
 
 class GlobusAuthentication(TypedDict, total=False):
