@@ -125,19 +125,25 @@ def validate_resources(
 
     # A request can never be admitted if it costs more than the user's token
     # bucket holds, so a context window larger than burst_tokens is unusable.
+    # tpm == 0 turns the token bucket off (as in orchestration.admit), so
+    # burst_tokens doesn't apply then.
     for model_resource in by_kind["Model"]:
         model_spec = model_resource.spec
         assert isinstance(model_spec, ModelSpec)
         if model_spec.max_model_len is None:
             continue
-        policy = model_spec.usage_limits
-        limits = [("default", policy.default.burst_tokens)] + [
-            (f"override {o.kind}={o.id}", o.burst_tokens)
-            for o in policy.overrides
-            if o.burst_tokens is not None
+        default = model_spec.usage_limits.default
+        limits = [("default", default.tpm, default.burst_tokens)] + [
+            (
+                f"override {o.kind}={o.id}",
+                default.tpm if o.tpm is None else o.tpm,
+                default.burst_tokens if o.burst_tokens is None else o.burst_tokens,
+            )
+            for o in model_spec.usage_limits.overrides
+            if o.tpm is not None or o.burst_tokens is not None
         ]
-        for where, burst_tokens in limits:
-            if burst_tokens < model_spec.max_model_len:
+        for where, tpm, burst_tokens in limits:
+            if tpm > 0 and burst_tokens < model_spec.max_model_len:
                 raise InvalidSpecError(
                     f"Model.{model_resource.name}: usage_limits {where} "
                     f"burst_tokens ({burst_tokens}) must be at least "
