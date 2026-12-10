@@ -310,10 +310,9 @@ class NginxManager:
         self.tmpdir = Path(tmpdir).resolve()
         self.tmpdir.mkdir(parents=True, exist_ok=True)
 
-        self.access_log_path = config.audit_dir / f"{config.job_name}.access.log"
-        self.audit_log_path = config.audit_dir / (
-            f"{config.job_name}.control-access.jsonl"
-        )
+        audit_dir = config.audit_dir.absolute()
+        self.access_log_path = audit_dir / f"{config.job_name}.access.log"
+        self.audit_log_path = audit_dir / f"{config.job_name}.control-access.jsonl"
         self.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Materialize cert/key PEMs from the config

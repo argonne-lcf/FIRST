@@ -69,6 +69,7 @@ class _PilotManager:
                     partial(
                         self._install_monitor_routes, head_ip=head_ip, port=opt.port
                     ),
+                    access_log_path=self.nginx.access_log_path,
                 )
             else:
                 logger.warning("Optional node monitor: interface or port not usable")

@@ -147,8 +147,12 @@ def test_publication_path_rejects_setid_and_links(tmp_path: Path) -> None:
         node_monitor._verify_executable(config.model_copy(update={"executable": link}))
 
 
-def test_local_exporter_private_token_and_owned_stop(tmp_path: Path) -> None:
+def test_local_exporter_private_token_and_owned_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pid_file, token_path_file = tmp_path / "pid", tmp_path / "token-path"
+    access_log = tmp_path / "audit" / "this-pilot.access.log"
+    monkeypatch.setenv("FIRST_PILOT_ACCESS_LOG", "/ignored/old.access.log")
     config = _executable(
         tmp_path / "exporter",
         'test "$*" = "--interface lo --port 20008 --head-ip 127.0.0.1 --token-file ${8}" || exit 9\n'
@@ -164,6 +168,7 @@ def test_local_exporter_private_token_and_owned_stop(tmp_path: Path) -> None:
         "127.0.0.1",
         tmp_path,
         lambda ips, token: routes.append((ips, token)),
+        access_log_path=access_log,
     )
     monitor.start()
     try:
@@ -178,7 +183,11 @@ def test_local_exporter_private_token_and_owned_stop(tmp_path: Path) -> None:
         pid = int(pid_file.read_text())
         assert os.getpgid(pid) == pid
         assert token.encode() not in (Path("/proc") / str(pid) / "cmdline").read_bytes()
-        assert token.encode() not in (Path("/proc") / str(pid) / "environ").read_bytes()
+        environ = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+        assert all(token.encode() not in variable for variable in environ)
+        assert [r for r in environ if r.startswith(b"FIRST_PILOT_ACCESS_LOG=")] == [
+            f"FIRST_PILOT_ACCESS_LOG={access_log}".encode()
+        ]
     finally:
         monitor.stop()
     assert not token_file.parent.exists()
@@ -204,13 +213,22 @@ def test_multinode_launcher_keeps_one_resident_rank_per_host(tmp_path: Path) -> 
         "/private/token",
     ]
     hosts = ["node-a.site", "node-b.site"]
-    ran = node_monitor_command(command, hosts, PalsDiscovery(launcher_path=fake_pals))
+    path = tmp_path / "current-pilot.access.log"
+    ran = node_monitor_command(
+        command,
+        hosts,
+        PalsDiscovery(launcher_path=fake_pals),
+        env={"FIRST_PILOT_ACCESS_LOG": str(path)},
+    )
     assert ran[0] == str(fake_pals)
     assert "--no-abort-on-failure" in ran and "--genvnone" in ran
     assert "--label" not in ran
     assert ran[ran.index("--timeout") + 1] == "0"
     assert ran[ran.index("--ppn") + 1] == "1"
     assert ran[ran.index("-n") + 1] == "2"
+    exported = ran.index("--genv")
+    assert ran.index("--genvnone") < exported < ran.index(str(config.executable))
+    assert ran[exported + 1] == f"FIRST_PILOT_ACCESS_LOG={path}"
     assert ran[-len(command) :] == command
 
 

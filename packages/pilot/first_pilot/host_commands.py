@@ -161,6 +161,7 @@ def _pals_command(
     timeout: int,
     abort_on_failure: bool,
     label_output: bool = True,
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     """Build one labeled rank per host using the allocation's PALS routing."""
     pals = _require_executable(launcher_path, label="PALS launcher")
@@ -174,6 +175,7 @@ def _pals_command(
         pals,
         "--pmi=pmix",
         "--genvnone",
+        *[arg for k, v in (env or {}).items() for arg in ("--genv", f"{k}={v}")],
         "--no-transfer",
         *(["--line-buffer", "--label"] if label_output else []),
         "--abort-on-failure" if abort_on_failure else "--no-abort-on-failure",
@@ -190,7 +192,11 @@ def _pals_command(
 
 
 def node_monitor_command(
-    command: list[str], hostnames: list[str], discovery: GpuDiscovery
+    command: list[str],
+    hostnames: list[str],
+    discovery: GpuDiscovery,
+    *,
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     """Start a resident exporter per physical node without aborting its peers."""
     if len(hostnames) == 1 and host_matches(socket.gethostname(), hostnames[0]):
@@ -204,6 +210,7 @@ def node_monitor_command(
         timeout=0,
         abort_on_failure=False,
         label_output=False,
+        env=env,
     )
 
 

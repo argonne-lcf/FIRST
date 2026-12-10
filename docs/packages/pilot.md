@@ -125,6 +125,13 @@ forward client headers, query parameters, or a request body. The exporter
 owns background sampling, freshness, and the latest snapshot. A scrape does
 not launch a collector or PALS. Failure does not gate model traffic.
 
+`FIRST_PILOT_ACCESS_LOG` supplies the exact, absolute NGINX access-log path
+for this pilot, not a directory, pattern, or caller-provided value. A site
+exporter may ignore this metadata. An exporter that reads it must first
+verify its own bound IPv4 address equals `--head-ip`; worker exporters must
+not open the file or report its request counts. FIRST does not read or ship
+the log as part of node monitoring.
+
 The controller's private `/discovery/v1/prometheus/pilot-nodes` endpoint
 includes allocated nodes on healthy idle or serving monitoring-enabled
 pilots. A failed exporter stays discoverable so Prometheus reports `up=0`;
