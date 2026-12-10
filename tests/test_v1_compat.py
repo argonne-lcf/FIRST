@@ -119,6 +119,15 @@ async def test_health_is_public(client: httpx.AsyncClient) -> None:
     assert resp.json() == {"status": "ok"}
 
 
+async def test_status_is_public_and_reflects_maintenance(
+    client: httpx.AsyncClient, db: async_sessionmaker[AsyncSession]
+) -> None:
+    await _seed(db, maintenance_notice="PM until 17:00")
+    resp = await client.get("/resource_server/status")
+    assert resp.status_code == 200
+    assert resp.json() == {"metis": True, "sophia": False}
+
+
 async def test_whoami_requires_auth(client: httpx.AsyncClient) -> None:
     assert (await client.get("/resource_server/whoami")).status_code == 401
 

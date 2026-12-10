@@ -5,6 +5,7 @@ Temporary V1 (`/resource_server`) compatibility shim.
 import logging
 from typing import Any, Literal
 
+import sqlalchemy as sa
 from fastapi import APIRouter
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -138,6 +139,17 @@ def _cluster_model_info(model: db.Model, cluster: str) -> ClusterModelInfo:
 @anon_router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@anon_router.get("/status")
+async def status(sess: DbSession) -> dict[str, bool]:
+    """
+    V1's public cluster status: each cluster maps to True unless it is under
+    maintenance.
+    """
+    notices = await db.Cluster.maintenance_notices(sess)
+    names = await sess.scalars(sa.select(db.Cluster.name).order_by(db.Cluster.name))
+    return {name: name not in notices for name in names}
 
 
 @router.get("/whoami", response_model=UserAuthEvent)
