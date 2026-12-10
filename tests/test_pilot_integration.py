@@ -477,6 +477,7 @@ async def test_idle_pilot_proxies_node_metrics_and_retains_failed_target(
         f"#!{sys.executable}\n"
         """\
 import argparse
+import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -487,6 +488,9 @@ p.add_argument("--head-ip")
 p.add_argument("--token-file", type=Path)
 a = p.parse_args()
 token = a.token_file.read_text().strip()
+assert os.environ["FIRST_PILOT_ACCESS_LOG"] == str(
+    Path(__file__).parent / "audit" / "nmetrics.access.log"
+)
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):

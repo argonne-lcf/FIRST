@@ -69,9 +69,17 @@ class NodeMonitor:
         head_ip: str | None,
         workdir: Path,
         on_routes: Callable[[tuple[str, ...], str], None],
+        *,
+        access_log_path: Path | None = None,
     ) -> None:
         self.config, self.hosts, self.discovery = config, hosts.copy(), discovery
         self.head_ip, self.workdir, self.on_routes = head_ip, workdir, on_routes
+        # Only the pilot-supplied exact path, never an inherited value or glob.
+        self._exporter_env = (
+            {"FIRST_PILOT_ACCESS_LOG": str(access_log_path.absolute())}
+            if access_log_path is not None
+            else {}
+        )
         self.incarnation = uuid.uuid4().hex
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -176,6 +184,7 @@ class NodeMonitor:
                     ],
                     self.hosts,
                     self.discovery,
+                    env=self._exporter_env,
                 )
                 self._serve(command, addresses, token)
         except Exception:
@@ -187,13 +196,16 @@ class NodeMonitor:
     ) -> None:
         env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
         if len(self.hosts) > 1:
-            # --genvnone keeps launcher bootstrap settings out of the ranks.
+            # --genvnone keeps launcher bootstrap settings out of the ranks;
+            # the command carries only our explicit exporter metadata.
             env.update(
                 (k, v)
                 for k, v in os.environ.items()
                 if k.startswith(("PBS_", "PALS_", "PMI_", "PMIX_", "SLINGSHOT_"))
                 or k in {"HOME", "LOGNAME", "TMPDIR", "USER"}
             )
+        else:
+            env.update(self._exporter_env)
         if self._stop.is_set():
             return
         child = subprocess.Popen(
