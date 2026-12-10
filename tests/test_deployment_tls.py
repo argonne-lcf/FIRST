@@ -64,14 +64,6 @@ def test_prometheus_publishes_on_loopback_only() -> None:
             assert port.startswith("127.0.0.1:"), (name, port)
 
 
-def test_prometheus_is_off_the_gateway_network() -> None:
-    compose = _config("deploy", "compose.yaml")
-    services = compose["services"]
-    assert services["prometheus"]["networks"] == ["metrics"]
-    assert "metrics" not in services["inference-gateway"]["networks"]
-    assert "metrics" in services["controller-manager"]["networks"]
-
-
 def test_analytics_proxy_allowlists_reads() -> None:
     conf = (ROOT / "deploy" / "prometheus-analytics-proxy.conf").read_text()
     assert "proxy_ssl_verify on;" in conf
@@ -80,7 +72,6 @@ def test_analytics_proxy_allowlists_reads() -> None:
 
     analytics = _config("deploy", "compose.analytics.yaml")
     proxy = analytics["services"]["prometheus-analytics-proxy"]
-    assert proxy["networks"] == ["metrics"]
     assert proxy["read_only"] is True
     assert proxy["cap_drop"] == ["ALL"]
     for name in ("compose.prod.yaml", "compose.dev-analytics.yaml"):

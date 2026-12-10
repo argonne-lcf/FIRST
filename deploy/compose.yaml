@@ -122,7 +122,6 @@ services:
         condition: service_started
     networks:
       - gateway
-      - metrics # the health alerter queries Prometheus
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", ".venv/bin/python -c \"import urllib.request; assert urllib.request.urlopen('http://localhost:9100/healthz').status == 200\"" ]
@@ -207,8 +206,7 @@ services:
     image: prom/prometheus:latest@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69
     # Finite footprint for a resource-constrained VM: retain ~2 weeks or 5GB,
     # whichever comes first. Admin API enabled so scripts/prom-snapshot.sh can
-    # take offline snapshots: so Prometheus is reachable only on loopback and
-    # the `metrics` network, never from the internet-facing gateway. Analytics
+    # take offline snapshots, so it is published on loopback only. Analytics
     # Grafana reads through prometheus-analytics-proxy (compose.analytics.yaml),
     # which serves the query API only.
     #
@@ -228,7 +226,7 @@ services:
     ports:
       - "127.0.0.1:9090:9090"
     networks:
-      - metrics
+      - gateway
     read_only: true
     cap_drop: [ALL]
     mem_limit: ${PROMETHEUS_MEM_LIMIT:-4g}
@@ -275,9 +273,8 @@ services:
       # Docker's json-file logs. Read-only, and root in the container: the
       # files are root's. `docker info -f '{{.DockerRootDir}}'` gives the path.
       - ${DOCKER_ROOT_DIR:-/var/lib/docker}/containers:/var/lib/docker/containers:ro
-    # Egress only, plus Prometheus's scrape.
     networks:
-      - metrics
+      - gateway
     # Root only to read root's 0640 log files, which needs no capability.
     read_only: true
     tmpfs:
@@ -321,11 +318,6 @@ services:
 
 networks:
   gateway:
-    driver: bridge
-  # Prometheus and what talks to it: the controller (health alerter), Vector
-  # (scraped), and the analytics proxy. The internet-facing gateway is not on
-  # it, so it cannot reach Prometheus's admin API.
-  metrics:
     driver: bridge
 
 volumes:

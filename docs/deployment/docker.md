@@ -43,8 +43,6 @@ flowchart TB
         PG[("postgres:18")]:::store
         RD[("redis:8")]:::store
         TUN["tunnel :1080<br/>(dev, opt-in)"]:::opt
-      end
-      subgraph mnet["Compose network: metrics"]
         PROM["prometheus :9090<br/>(loopback-published)"]:::obs
         APX["prometheus-analytics-proxy<br/>read-only"]:::obs
       end
@@ -93,9 +91,7 @@ flowchart TB
   but expendable and **not** backed up.
 - **prometheus** — scrapes the controller-manager and the pilot backends it
   discovers. Bounded footprint (retain ~15 days / 5 GB) with the admin API enabled
-  for snapshots, so it is published on `127.0.0.1:9090` only and sits on its own
-  `metrics` network with the controller (the health alerter), Vector and the
-  analytics proxy: the internet-facing apiserver cannot reach it. Query limits
+  for snapshots, so it is published on `127.0.0.1:9090` only. Query limits
   (`--query.timeout`, `--query.max-samples`, `--query.max-concurrency`) and a
   memory limit (`PROMETHEUS_MEM_LIMIT`, default 4g) keep dashboard queries from
   starving the gateway. Requires TLS 1.3.
