@@ -692,11 +692,11 @@ async def test_authorization_matrix(
             assert row["request_time"] >= 0
             for phase in ("connect", "header", "response"):
                 assert re.fullmatch(r"\d+\.\d{3}", row[f"upstream_{phase}_time"])
-        denied = next(
+        denied_log = next(
             r for r in records if r["traffic"] == "control" and r["status"] == 403
         )
         assert all(
-            denied[k] == ""
+            denied_log[k] == ""
             for k in (
                 "upstream_status",
                 "upstream_connect_time",
