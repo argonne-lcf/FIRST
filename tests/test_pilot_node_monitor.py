@@ -19,6 +19,7 @@ from first_common.schema.types import NodeMonitorConfig, PalsDiscovery, SSHDisco
 from first_pilot import host_commands, node_monitor
 from first_pilot.host_commands import node_monitor_command
 from first_pilot.node_monitor import NodeMonitor
+from tests.fixtures.pki import loopback_interface
 
 
 def _executable(path: Path, body: str) -> NodeMonitorConfig:
@@ -29,7 +30,7 @@ def _executable(path: Path, body: str) -> NodeMonitorConfig:
         executable=path,
         sha256=hashlib.sha256(content).hexdigest(),
         port=20008,
-        interface="lo",
+        interface=loopback_interface(),
     )
 
 
@@ -155,7 +156,8 @@ def test_local_exporter_private_token_and_owned_stop(
     monkeypatch.setenv("FIRST_PILOT_ACCESS_LOG", "/ignored/old.access.log")
     config = _executable(
         tmp_path / "exporter",
-        'test "$*" = "--interface lo --port 20008 --head-ip 127.0.0.1 --token-file ${8}" || exit 9\n'
+        f'test "$*" = "--interface {loopback_interface()} --port 20008 '
+        '--head-ip 127.0.0.1 --token-file ${8}" || exit 9\n'
         f'printf "%s" "$8" > {shlex.quote(str(token_path_file))}\n'
         f"echo $$ > {shlex.quote(str(pid_file))}\n"
         "exec /bin/sleep 60\n",
@@ -182,12 +184,14 @@ def test_local_exporter_private_token_and_owned_stop(
         assert stat.S_IMODE(token_file.parent.stat().st_mode) == 0o700
         pid = int(pid_file.read_text())
         assert os.getpgid(pid) == pid
-        assert token.encode() not in (Path("/proc") / str(pid) / "cmdline").read_bytes()
-        environ = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
-        assert all(token.encode() not in variable for variable in environ)
-        assert [r for r in environ if r.startswith(b"FIRST_PILOT_ACCESS_LOG=")] == [
-            f"FIRST_PILOT_ACCESS_LOG={access_log}".encode()
-        ]
+        if sys.platform == "linux":  # /proc is Linux-only
+            proc = Path("/proc") / str(pid)
+            assert token.encode() not in (proc / "cmdline").read_bytes()
+            environ = (proc / "environ").read_bytes().split(b"\0")
+            assert all(token.encode() not in variable for variable in environ)
+            assert [r for r in environ if r.startswith(b"FIRST_PILOT_ACCESS_LOG=")] == [
+                f"FIRST_PILOT_ACCESS_LOG={access_log}".encode()
+            ]
     finally:
         monitor.stop()
     assert not token_file.parent.exists()

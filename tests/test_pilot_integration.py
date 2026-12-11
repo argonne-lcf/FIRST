@@ -50,7 +50,7 @@ from tests.fixtures.local_scheduler import (
     LocalSchedulerAdapter,
     make_mock_pilot_env,
 )
-from tests.fixtures.pki import PILOT_TEST_CLUSTER, PilotPKI
+from tests.fixtures.pki import PILOT_TEST_CLUSTER, PilotPKI, loopback_interface
 
 pytestmark = [
     pytest.mark.skipif(which("nginx") is None, reason="nginx not installed"),
@@ -115,7 +115,7 @@ def _free_port_window(n: int = 2) -> int:
 @pytest.fixture
 def workdir(request: pytest.FixtureRequest) -> Iterator[Path]:
     with TemporaryDirectory(prefix="pilot-it-") as td:
-        path = Path(td)
+        path = Path(td).resolve()  # macOS: /var -> /private/var
         yield path
         if request.session.testsfailed:
             for log in sorted(path.rglob("*.log")):
@@ -515,7 +515,7 @@ with HTTPServer((a.head_ip, a.port), Handler) as server:
     submitter.pilot_config.node_monitor = NodeMonitorConfig(
         executable=sampler,
         sha256=hashlib.sha256(sampler.read_bytes()).hexdigest(),
-        interface="lo",
+        interface=loopback_interface(),
         port=_free_port_window(),
     )
     addr = await _submit_and_wait_ready(submitter, scheduler, "nmetrics")
@@ -567,7 +567,7 @@ async def test_authorization_matrix(
     submitter.pilot_config.node_monitor = NodeMonitorConfig(
         executable=workdir / "missing-sampler",
         sha256="0" * 64,
-        interface="lo",
+        interface=loopback_interface(),
         port=_free_port_window(),
     )
     addr = await _submit_and_wait_ready(submitter, scheduler, "gamma")
