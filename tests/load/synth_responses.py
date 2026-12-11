@@ -267,13 +267,13 @@ def main() -> None:
     p.add_argument("-n", type=int, default=100, help="number of requests")
     p.add_argument(
         "--model",
-        default="openai/gpt-oss-120b",
+        default="inkling-2-small",
         help="'model' in each body (responses_blast --model overrides it)",
     )
     p.add_argument(
         "--max-context",
         type=int,
-        default=131_072,
+        default=1_048_576,
         help="input + output must fit in this many tokens",
     )
     p.add_argument(

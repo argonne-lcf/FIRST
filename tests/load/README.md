@@ -230,5 +230,5 @@ histograms (in the script) come from `synth_responses.py`:
 
 ```bash
 uv run --with tiktoken python tests/load/synth_responses.py -n 100 \
-    --max-context 131072 --out loadtest-runs/synth-responses.jsonl
+    --max-context 1048576 --out loadtest-runs/synth-responses.jsonl
 ```
