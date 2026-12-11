@@ -337,9 +337,6 @@ class GlobusAuthService:
         Returns UserAuthEvent if and only if the user is authenticated.  Raises
         Unauthorized otherwise.
         """
-        # Make sure the request is authenticated
-        if token.scheme != "Bearer":
-            raise Unauthorized("Authorization type should be Bearer.")
 
         # Introspect the access token
         introspection = await self.introspect_token(token.credentials)
@@ -396,32 +393,29 @@ class GlobusAuthService:
 
 class AmSCAuthService:
     def __init__(self, client_state: ClientState) -> None:
-        cfg = client_state.settings.amsc
-        jwks_client = client_state.amsc_jwks_client
-        assert cfg is not None and jwks_client is not None
-        self.cfg = cfg
-        self.jwks_client = jwks_client
+        self.cfg = client_state.settings.amsc
+        self.jwks_client = client_state.amsc_jwks_client
         self.repo = client_state.redis_repo
 
     def supports(self, bearer_token: str) -> bool:
-        # AmSC tokens are JWTs; route by issuer without verifying the signature.
+        """Only return True if token can be decoded with expected issuer."""
+        if self.cfg is None or self.jwks_client is None:
+            return False
         try:
             claims = jwt.decode(bearer_token, options={"verify_signature": False})
         except Exception:
             return False
         return claims.get("iss") == self.cfg.issuer
 
+    # TODO: Incorporate reusable cache logic (e.g., decorator, reusable functions, ...)
     async def validate_access_token(
         self, token: HTTPAuthorizationCredentials
     ) -> UserAuthEvent:
         """
-        Verify the AmSC JWT and recover the user identity from the userinfo
-        endpoint.  Caches results in Redis like Globus introspection.
-
-        Raises Unauthorized otherwise.
+        Returns UserAuthEvent if and only if the user is authenticated.  Raises
+        Unauthorized otherwise.
         """
-        bearer_token = token.credentials
-        token_hash = hashlib.sha256(f"amsc:{bearer_token}".encode()).hexdigest()
+        token_hash = hashlib.sha256(f"amsc:{token.credentials}".encode()).hexdigest()
 
         cached_result = await self.repo.get_cached_token(token_hash)
         if cached_result is not None:
@@ -431,8 +425,8 @@ class AmSCAuthService:
             return UserAuthEvent.model_validate_json(cached_result)
 
         try:
-            claims = await self._verify_jwt(bearer_token)
-            user = await self._get_user(bearer_token, claims)
+            claims = await self._verify_jwt(token.credentials)
+            user = await self._get_user(token.credentials)
         except Unauthorized as e:
             # Introspection error!  60 seconds cooldown period before retrying.
             # NX: never replace a valid result cached by a concurrent request.
@@ -463,17 +457,15 @@ class AmSCAuthService:
         except jwt.PyJWTError as e:
             raise Unauthorized(f"AmSC token rejected: {e}")
 
-    async def _get_user(
-        self, bearer_token: str, claims: dict[str, Any]
-    ) -> UserAuthEvent:
+    async def _get_user(self, bearer_token: str) -> UserAuthEvent:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
+                userinfo_response = await client.post(
                     self.cfg.userinfo_url,
                     headers={"Authorization": f"Bearer {bearer_token}"},
                 )
-            resp.raise_for_status()
-            userinfo = resp.json()
+            userinfo_response.raise_for_status()
+            userinfo = userinfo_response.json()
         except Exception as e:
             raise Unauthorized(f"Could not fetch AmSC userinfo. {e}")
 
@@ -481,11 +473,12 @@ class AmSCAuthService:
         if not username or "<" in username or ">" in username:
             raise Unauthorized("AmSC username could not be recovered.")
 
+        # TODO: Make more vetting and add IdP information
         return UserAuthEvent(
-            id=str(claims["sub"]),
+            id=userinfo["sub"],
             name=userinfo.get("name") or "",
             username=username,
-            user_group_uuids=list(userinfo.get("groups", [])),
+            user_group_uuids=[],
             idp_id=self.cfg.issuer,
             idp_name=self.cfg.issuer,
             auth_service=AuthService.AMSC.value,
