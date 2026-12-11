@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     SecretStr,
     computed_field,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -101,15 +102,47 @@ class GlobusAuthSettings(BaseSettings):
             return ", ".join(domains_string) + ", or providers with approved projects"
 
 
+SECRET_FILE_PREFIX = "file://"
+
+
+def read_secret_file(value: object) -> object:
+    """
+    Resolve an operator-set secret given as `file:///absolute/path` to the
+    file's contents, so the secret can live in a mounted file instead of the
+    environment (where `docker inspect` and `docker compose config` show it).
+    Other values pass through unchanged.
+
+    Settings only: manifests use SecretRef, whose env_var:// allowlist must not
+    gain a file scheme (a manifest could then send any mounted file upstream).
+    """
+    if not isinstance(value, str) or not value.startswith(SECRET_FILE_PREFIX):
+        return value
+    path = Path(value.removeprefix(SECRET_FILE_PREFIX))
+    if not path.is_absolute():
+        raise ValueError(f"secret file path must be absolute: {str(path)!r}")
+    try:
+        secret = path.read_text().strip()
+    except OSError as e:
+        raise ValueError(f"cannot read secret file {str(path)!r}: {e.strerror}")
+    if not secret:
+        raise ValueError(f"secret file {str(path)!r} is empty")
+    return secret
+
+
 class KeycloakSettings(BaseSettings):
     base_url: str
     realm: str
     impersonation_client_id: str
+    # The secret itself, or file:///run/secrets/keycloak/<name> (preferred)
     impersonation_client_secret: SecretStr
     audience: str
     requested_subject: str = "openinference_svc"
     ssl_verify: bool = True
     timeout: float = 10.0
+
+    _secret_from_file = field_validator("impersonation_client_secret", mode="before")(
+        read_secret_file
+    )
 
     @property
     def token_url(self) -> str:

@@ -36,6 +36,7 @@ pki: sync
 		$(foreach d,$(PROMETHEUS_DNS),--prometheus-dns $(d)) \
 		$(foreach i,$(PROMETHEUS_IP),--prometheus-ip $(i))
 	mkdir -p pki/upstream  # StaticDeployment mTLS sets, mounted by compose
+	mkdir -p pki/keycloak  # Keycloak client secrets, mounted into controller-manager
 	mkdir -p pki/log-shipping  # private CAs for S3 / ClickHouse, mounted by compose
 
 # The compose shortcuts below read COMPOSE_FILE / COMPOSE_PROJECT_NAME from .env.

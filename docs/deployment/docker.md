@@ -153,6 +153,14 @@ The stack bind-mounts a few host paths. They must exist before `up`:
   Files are read when clients are built: after rotating a set, restart
   `inference-gateway` and `controller-manager`. `make pki` creates the empty
   directory.
+- **`pki/keycloak/`** — Keycloak impersonation client secrets, one file per
+  client (just the secret), bind-mounted read-only at `/run/secrets/keycloak/`
+  in `controller-manager` only. Reference each from `FIRST_KEYCLOAK_CLIENTS` as
+  `"impersonation_client_secret": "file:///run/secrets/keycloak/<name>"`, so
+  the secret never appears in the environment (`docker inspect`,
+  `docker compose config`). Owned by uid 900, mode `0400`. Read at startup:
+  after rotating, restart `controller-manager`. `make pki` creates the empty
+  directory.
 - **`packages/admin-console/dist`** — the built admin UI, mounted into
   `controller-manager`, which serves it at
   `http://localhost:9100/admin-console/`. Build it (`npm run build` in

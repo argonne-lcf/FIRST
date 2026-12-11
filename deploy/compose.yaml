@@ -98,6 +98,10 @@ services:
         target: pilot_client.key
     volumes:
       - ../pki/upstream:/run/secrets/upstream:ro
+      # Keycloak impersonation client secrets, one file per client, referenced
+      # as file:///run/secrets/keycloak/<name> in FIRST_KEYCLOAK_CLIENTS.
+      # Controller only: the gateway must hold no scheduler credential.
+      - ../pki/keycloak:/run/secrets/keycloak:ro
       # The built admin console, served at http://localhost:9100/admin-console/
       - ../packages/admin-console/dist:/app/admin-console:ro
       # What the prompt shippers last did, for the health alerter.
