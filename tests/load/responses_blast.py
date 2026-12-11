@@ -67,6 +67,7 @@ _TERMINAL = re.compile(
 )
 _USAGE = re.compile(rb'"(input_tokens|output_tokens|cached_tokens)":\s*(\d+)')
 _MESSAGE = re.compile(rb'"(?:message|reason|code)":\s*"((?:[^"\\]|\\.){0,200})"')
+_REASON = re.compile(rb'"incomplete_details":\s*\{\s*"reason":\s*"([^"]*)"')
 _CARRY = 128  # bytes kept across chunks so a pattern split by a boundary is seen
 _TAIL_MAX = 1 << 20  # cap on bytes kept after the terminal event (for usage)
 
@@ -141,6 +142,7 @@ class Stats:
     def reset(self) -> None:
         self.started = 0
         self.ok = 0
+        self.length_capped = 0
         self.errors: Counter[str] = Counter()
         self.ttft: list[float] = []
         self.e2e: list[float] = []
@@ -156,6 +158,7 @@ class Stats:
             "inflight": inflight,
             "started": self.started,
             "ok": self.ok,
+            "length_capped": self.length_capped,
             "errors": dict(self.errors),
             "ttft": self.ttft,
             "e2e": self.e2e,
@@ -182,7 +185,11 @@ async def _one_request(
     max_gap = 0.0
     nbytes = 0
     terminal: bytes | None = None
-    tail = b""  # bytes from the terminal event on, for usage / error message
+    # The terminal event carries usage / error details *before* its "type"
+    # field, so keep the current, unfinished SSE event (from the last blank
+    # line on) and take the whole event once its type shows up.
+    pending = b""
+    tail = b""  # the terminal event and anything after it
     carry = b""
     try:
         async with session.post(url, data=body, headers=headers) as resp:
@@ -203,17 +210,23 @@ async def _one_request(
                     if len(tail) < _TAIL_MAX:
                         tail += chunk
                     continue
-                buf = carry + chunk
                 if ttft is None:
-                    if _DELTA.search(buf):
+                    if _DELTA.search(carry + chunk):
                         ttft = now - t0
+                    carry = (carry + chunk)[-_CARRY:]
                 else:
                     max_gap = max(max_gap, now - last)
                 last = now
-                if m := _TERMINAL.search(buf):
+                pending += chunk
+                if m := _TERMINAL.search(pending):
                     terminal = m.group(1)
-                    tail = buf[m.start() :]
-                carry = buf[-_CARRY:]
+                    start = _event_start(pending, m.start())
+                    tail = pending[start:]
+                    continue
+                # Drop finished events ("\n\n" or "\r\n\r\n" ends one).
+                cut = _event_start(pending, len(pending))
+                if cut:
+                    pending = pending[cut:]
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
@@ -238,11 +251,23 @@ async def _one_request(
         return rec
     usage = {k.decode(): int(v) for k, v in _USAGE.findall(tail)}
     rec.update(usage)
-    if terminal != b"response.completed":
+    if terminal == b"response.incomplete":
+        m = _REASON.search(tail)
+        reason = m.group(1).decode() if m else "unknown"
+        rec["incomplete"] = reason
+        if reason != "max_output_tokens":  # hitting the length cap is a success
+            rec["error"] = f"incomplete:{reason}"
+    elif terminal != b"response.completed":
         rec["error"] = terminal.decode()
         if m := _MESSAGE.search(tail):
             rec["detail"] = m.group(1).decode(errors="replace")
     return rec
+
+
+def _event_start(buf: bytes, end: int) -> int:
+    """Index where the SSE event containing buf[end - 1] begins."""
+    cut = max(buf.rfind(b"\n\n", 0, end), buf.rfind(b"\n\r\n", 0, end))
+    return 0 if cut < 0 else buf.index(b"\n", cut + 1) + 1
 
 
 def _record(stats: Stats, rec: dict[str, Any]) -> None:
@@ -250,6 +275,7 @@ def _record(stats: Stats, rec: dict[str, Any]) -> None:
         stats.errors[err] += 1
         return
     stats.ok += 1
+    stats.length_capped += "incomplete" in rec
     stats.e2e.append(rec["e2e_ms"])
     if "ttft_ms" in rec:
         stats.ttft.append(rec["ttft_ms"])
@@ -437,6 +463,7 @@ class Totals:
     def __init__(self) -> None:
         self.started = 0
         self.ok = 0
+        self.length_capped = 0
         self.errors: Counter[str] = Counter()
         self.ttft: list[float] = []
         self.e2e: list[float] = []
@@ -449,6 +476,7 @@ class Totals:
     def add(self, s: dict[str, Any]) -> None:
         self.started += s["started"]
         self.ok += s["ok"]
+        self.length_capped += s["length_capped"]
         self.errors.update(s["errors"])
         self.ttft += s["ttft"]
         self.e2e += s["e2e"]
@@ -696,6 +724,7 @@ def main() -> None:
         "wall_s": wall,
         "started": totals.started,
         "ok": totals.ok,
+        "ok_length_capped": totals.length_capped,
         "errors": dict(totals.errors.most_common()),
         "error_rate": nerr / finished if finished else 0.0,
         "ok_per_s": totals.ok / wall,
@@ -719,7 +748,8 @@ def main() -> None:
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(
         f"\n== {wall:.0f}s, {total} concurrent streams ==\n"
-        f"ok {totals.ok} ({summary['ok_per_s']:.1f}/s), errors {nerr} "
+        f"ok {totals.ok} ({summary['ok_per_s']:.1f}/s; {totals.length_capped} "
+        f"stopped at max_output_tokens), errors {nerr} "
         f"({summary['error_rate']:.1%}), cancelled at end "
         f"{totals.started - finished}\n"
         f"tokens/s: in {summary['input_tok_per_s']:.0f} "
