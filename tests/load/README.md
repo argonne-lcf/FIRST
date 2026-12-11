@@ -202,3 +202,33 @@ connection per request, to price the TLS handshake), `--cacheable-prompts`
 
 Running the sweep twice, once from outside (through Cloudflare) and once from a
 host next to the gateway, splits `network` into its edge and local parts.
+
+## Agent-fleet replay (`responses_blast.py`)
+
+A separate, standalone script (needs only aiohttp) that replays recorded OpenAI
+Responses requests as SSE streams, nonstop, from `workers × concurrency` agents.
+It simulates many Codex-style agents at once:
+
+```bash
+uv run python tests/load/responses_blast.py \
+    --url https://inference-api.alcf.anl.gov/resource_server/<cluster>/<fw>/v1/responses \
+    --requests ./sampled-requests/ -w 16 -c 625 --ramp 60 --duration 600
+```
+
+`--requests` takes `*.json` (one body) or `*.jsonl` (one body per line) files or
+directories; a `{"body": {...}}` wrapper is unwrapped. See `--help` for the rest.
+
+Each agent has a fixed identity for its whole life: a random string in front of
+`instructions` and the same string as `X-ALCF-Session-ID`. That models many
+long-lived agents, each with its own warm prefix (and, with
+`sticky_session_duration_min` set on the model, its own backend), instead of
+one prefix shared by all. `--prefix-nonce request` makes every request cold;
+`--prefix-nonce off` replays bodies verbatim.
+
+Synthetic Codex-like requests that follow production's input/output length
+histograms (in the script) come from `synth_responses.py`:
+
+```bash
+uv run --with tiktoken python tests/load/synth_responses.py -n 100 \
+    --max-context 131072 --out loadtest-runs/synth-responses.jsonl
+```
