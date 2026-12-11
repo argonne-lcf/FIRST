@@ -399,8 +399,6 @@ class AmSCAuthService:
 
     def supports(self, bearer_token: str) -> bool:
         """Only return True if token can be decoded with expected issuer."""
-        if self.cfg is None or self.jwks_client is None:
-            return False
         try:
             claims = jwt.decode(bearer_token, options={"verify_signature": False})
         except Exception:
@@ -489,7 +487,10 @@ class AuthDispatcher:
     def __init__(self, client_state: ClientState) -> None:
         # Non-default token types get registered here when configured.
         self.authenticators: list[TokenAuthenticator] = []
-        if client_state.settings.amsc is not None:
+        if (
+            client_state.settings.amsc is not None
+            and client_state.amsc_jwks_client is not None
+        ):
             self.authenticators.append(AmSCAuthService(client_state))
         # Globus is the mandatory default: any token no authenticator
         # recognizes goes to it, and its introspection rejects invalid tokens.
