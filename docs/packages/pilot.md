@@ -137,9 +137,10 @@ includes allocated nodes on healthy idle or serving monitoring-enabled
 pilots. A failed exporter stays discoverable so Prometheus reports `up=0`;
 a live exporter reports stale or unavailable samples separately. The
 incarnation prevents stale targets from scraping a replacement allocation on
-the same address. Mount an environment-specific scrape file under
-`/etc/prometheus/scrape.d/` if needed; the default directory is empty. Node
-targets are separate from model `/metrics` discovery.
+the same address. Scrape jobs live in `deploy/prometheus-scrape.d/`, mounted
+at `/etc/prometheus/scrape.d/`; it ships with the Tara job. Set
+`FIRST_PROMETHEUS_SCRAPE_DIR` to mount a different directory. Node targets are
+separate from model `/metrics` discovery.
 
 ### Replica manager — `replica_manager.py`
 

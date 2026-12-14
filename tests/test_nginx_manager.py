@@ -109,18 +109,25 @@ def _block(rendered: str, header: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("filename", "body_size"),
-    [("nginx.conf", "16m"), ("nginx.prod.conf.example", "20M")],
+    ("filename", "body_size", "gateway_location"),
+    [
+        ("nginx.conf", "16m", "location /"),
+        (
+            "nginx.prod.conf.example",
+            "20M",
+            "location ~ ^/(api|resource_server)/",
+        ),
+    ],
 )
 def test_gateway_frontdoor_templates_allow_large_silent_prefill(
-    filename: str, body_size: str
+    filename: str, body_size: str, gateway_location: str
 ) -> None:
     config = (Path(__file__).resolve().parents[1] / "deploy" / filename).read_text()
     server_preamble = re.split(r"(?m)^server \{", config, maxsplit=1)[1].split(
         "location", 1
     )[0]
     assert re.findall(r"client_max_body_size\s+(\w+);", server_preamble) == [body_size]
-    proxy = _block(config, "location /")
+    proxy = _block(config, gateway_location)
     for name in ("proxy_read_timeout", "proxy_send_timeout", "send_timeout"):
         assert re.findall(rf"\b{name}\s+(\d+)s;", proxy) == ["900"]
     assert re.findall(r"proxy_connect_timeout\s+(\d+)s;", proxy) == ["600"]

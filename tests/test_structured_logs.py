@@ -474,7 +474,7 @@ async def test_non_inference_request_body_not_logged(
     await asyncio.sleep(0.05)
 
     by_stream = {r["stream"]: r for r in capture_events}
-    assert by_stream["request"]["path"] == "/whoami"
+    assert by_stream["request"]["path"] == "/api/whoami"
     assert by_stream["request"]["body"] is None
     assert by_stream["request"]["body_stored"] is False
     assert by_stream["response"]["body"] is None
@@ -899,7 +899,7 @@ async def test_response_summary_non_inference(
     request, row = _only(capture_events, "request"), _only(capture_events, "response")
     assert row["request_id"] == request["request_id"]
     assert row["method"] == "GET"
-    assert row["path"] == "/whoami"
+    assert row["path"] == "/api/whoami"
     assert row["origin_ip"] == request["origin_ip"] == "127.0.0.1"
     assert row["auth_attempted"] is True
     assert row["user_id"] == request["user_id"]

@@ -39,7 +39,7 @@ async def baseline(control_client: httpx.AsyncClient) -> None:
 
 
 async def _get_models(client: httpx.AsyncClient) -> list[dict[str, Any]]:
-    resp = await client.get("/api/catalog/v1/models", headers=auth_header(ADMIN_TOKEN))
+    resp = await client.get("/catalog/v1/models", headers=auth_header(ADMIN_TOKEN))
     assert resp.status_code == 200
     return resp.json()  # type: ignore[no-any-return]
 

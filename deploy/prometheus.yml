@@ -1,7 +1,8 @@
 global:
   scrape_interval: 15s
 
-# Optional operator-selected site jobs; the default directory has no fragments.
+# Site jobs, from deploy/prometheus-scrape.d (ships with Tara node monitoring)
+# unless FIRST_PROMETHEUS_SCRAPE_DIR selects another directory.
 scrape_config_files:
   - /etc/prometheus/scrape.d/*.yml
 
