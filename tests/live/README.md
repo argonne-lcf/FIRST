@@ -87,7 +87,7 @@ the admin API's `/catalog/v1/models`. If a limit is unlimited for you, the test 
 
 | Variable | Default | |
 |---|---|---|
-| `inference_base_url` | `http://localhost:8000` | gateway (nginx) |
+| `inference_base_url` | `http://localhost:8000/api` | gateway (nginx), with the `/api` prefix |
 | `admin_base_url` | `http://localhost:9100` | admin API (control plane and full catalog) |
 | `LIVE_REDIS_URL` | `FIRST_REDIS_URL` from `.env.compose`, host `127.0.0.1` | |
 | `LIVE_CHAOS_CLUSTER` / `LIVE_CHAOS_PORT` | `tara` / `18765` | chaos deployments' cluster; sidecar control port on 127.0.0.1 |

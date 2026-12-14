@@ -63,7 +63,7 @@ def _request_log(request_id: str = "rid-1") -> RequestLog:
         idp_name="IdP",
         auth_service="globus",
         method="POST",
-        path="/federated/v1/chat/completions",
+        path="/api/federated/v1/chat/completions",
         origin_ip="1.2.3.4",
         content_length=10,
     )
@@ -342,7 +342,7 @@ async def test_three_events_share_request_id_streaming(
 
     async with client.stream(
         "POST",
-        "/federated/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
         headers=auth_header(USER_TOKEN),
         json={
             "model": "open/model",
@@ -409,7 +409,7 @@ async def test_messages_stream_logs_total_tokens(
 
     async with client.stream(
         "POST",
-        "/federated/v1/messages",
+        "/api/federated/v1/messages",
         headers=auth_header(USER_TOKEN),
         json={**_CHAT, "max_tokens": 16, "stream": True},
     ) as resp:
@@ -438,7 +438,7 @@ async def test_inference_log_carries_token_estimation_calibration(
         capture_events.clear()
         async with client.stream(
             "POST",
-            "/federated/v1/chat/completions",
+            "/api/federated/v1/chat/completions",
             headers=auth_header(USER_TOKEN),
             json={
                 "model": "open/model",
@@ -469,12 +469,12 @@ async def test_inference_log_carries_token_estimation_calibration(
 async def test_non_inference_request_body_not_logged(
     client: httpx.AsyncClient, capture_events: list[dict[str, Any]]
 ) -> None:
-    resp = await client.get("/whoami", headers=auth_header(USER_TOKEN))
+    resp = await client.get("/api/whoami", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200
     await asyncio.sleep(0.05)
 
     by_stream = {r["stream"]: r for r in capture_events}
-    assert by_stream["request"]["path"] == "/whoami"
+    assert by_stream["request"]["path"] == "/api/whoami"
     assert by_stream["request"]["body"] is None
     assert by_stream["request"]["body_stored"] is False
     assert by_stream["response"]["body"] is None
@@ -497,7 +497,9 @@ async def test_request_log_origin_ip(
     headers: dict[str, str],
     expected: str,
 ) -> None:
-    resp = await client.get("/whoami", headers={**auth_header(USER_TOKEN), **headers})
+    resp = await client.get(
+        "/api/whoami", headers={**auth_header(USER_TOKEN), **headers}
+    )
     assert resp.status_code == 200
     requests = [r for r in capture_events if r["stream"] == "request"]
     assert len(requests) == 1
@@ -507,8 +509,8 @@ async def test_request_log_origin_ip(
 @pytest.mark.parametrize(
     "path",
     [
-        "/federated/v1/chat/completions",
-        "/deployments/test/v1/responses",
+        "/api/federated/v1/chat/completions",
+        "/api/deployments/test/v1/responses",
         "/resource_server/minerva/api/v1/messages",
     ],
 )
@@ -586,7 +588,7 @@ async def test_streaming_response_names_deployment(client: httpx.AsyncClient) ->
     await _inject_streaming_backend()
     async with client.stream(
         "POST",
-        "/federated/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
         headers=auth_header(USER_TOKEN),
         json={**_CHAT, "stream": True},
     ) as resp:
@@ -605,7 +607,9 @@ async def test_unary_response_names_deployment(client: httpx.AsyncClient) -> Non
     }
     await _inject_backend(backend.respond(json=body))
     resp = await client.post(
-        "/federated/v1/chat/completions", headers=auth_header(USER_TOKEN), json=_CHAT
+        "/api/federated/v1/chat/completions",
+        headers=auth_header(USER_TOKEN),
+        json=_CHAT,
     )
     assert resp.status_code == 200
     assert resp.headers[DEPLOYMENT_HEADER] == "dep-open"
@@ -617,7 +621,9 @@ async def test_upstream_4xx_names_deployment(client: httpx.AsyncClient) -> None:
     _seed_streaming_config()
     await _inject_backend(backend.respond(400, text="bad request"))
     resp = await client.post(
-        "/federated/v1/chat/completions", headers=auth_header(USER_TOKEN), json=_CHAT
+        "/api/federated/v1/chat/completions",
+        headers=auth_header(USER_TOKEN),
+        json=_CHAT,
     )
     assert resp.status_code == 400
     assert resp.headers[DEPLOYMENT_HEADER] == "dep-open"
@@ -654,7 +660,9 @@ async def test_unary_response_reports_gateway_and_upstream_time(
 
     await _inject_backend(slow_backend)
     resp = await client.post(
-        "/federated/v1/chat/completions", headers=auth_header(USER_TOKEN), json=_CHAT
+        "/api/federated/v1/chat/completions",
+        headers=auth_header(USER_TOKEN),
+        json=_CHAT,
     )
     assert resp.status_code == 200
     timing = _server_timing(resp)
@@ -670,7 +678,7 @@ async def test_streaming_response_reports_time_to_upstream_headers(
     await _inject_streaming_backend()
     async with client.stream(
         "POST",
-        "/federated/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
         headers=auth_header(USER_TOKEN),
         json={**_CHAT, "stream": True},
     ) as resp:
@@ -685,7 +693,9 @@ async def test_upstream_error_still_reports_upstream_time(
     _seed_streaming_config()
     await _inject_backend(backend.respond(400, text="bad request"))
     resp = await client.post(
-        "/federated/v1/chat/completions", headers=auth_header(USER_TOKEN), json=_CHAT
+        "/api/federated/v1/chat/completions",
+        headers=auth_header(USER_TOKEN),
+        json=_CHAT,
     )
     assert resp.status_code == 400
     assert {"gateway", "upstream"} <= _server_timing(resp).keys()
@@ -722,7 +732,7 @@ async def _post_and_get_log(
 ) -> tuple[httpx.Response, dict[str, Any]]:
     capture_events.clear()
     resp = await client.post(
-        "/federated/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
         headers=auth_header(USER_TOKEN),
         json=json_body,
     )
@@ -812,7 +822,7 @@ async def test_stream_broken_by_backend_logged_as_upstream_error(
     with pytest.raises(Exception):
         async with client.stream(
             "POST",
-            "/federated/v1/chat/completions",
+            "/api/federated/v1/chat/completions",
             headers=auth_header(USER_TOKEN),
             json={**_CHAT, "stream": True},
         ) as resp:
@@ -882,14 +892,14 @@ async def test_response_summary_without_auth(
 async def test_response_summary_non_inference(
     client: httpx.AsyncClient, capture_events: list[dict[str, Any]]
 ) -> None:
-    resp = await client.get("/whoami", headers=auth_header(USER_TOKEN))
+    resp = await client.get("/api/whoami", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200
     await asyncio.sleep(0.05)
 
     request, row = _only(capture_events, "request"), _only(capture_events, "response")
     assert row["request_id"] == request["request_id"]
     assert row["method"] == "GET"
-    assert row["path"] == "/whoami"
+    assert row["path"] == "/api/whoami"
     assert row["origin_ip"] == request["origin_ip"] == "127.0.0.1"
     assert row["auth_attempted"] is True
     assert row["user_id"] == request["user_id"]
@@ -902,7 +912,7 @@ async def test_response_summary_failed_auth(
     client: httpx.AsyncClient, capture_events: list[dict[str, Any]]
 ) -> None:
     resp = await client.post(
-        "/federated/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
         headers=auth_header(INVALID_TOKEN),
         json=_CHAT,
     )
@@ -912,7 +922,7 @@ async def test_response_summary_failed_auth(
     row = _only(capture_events, "response")
     assert row["status_code"] == 401
     assert row["method"] == "POST"
-    assert row["path"] == "/federated/v1/chat/completions"
+    assert row["path"] == "/api/federated/v1/chat/completions"
     assert row["auth_attempted"] is True
     assert row["user_id"] is None
     assert row["model"] is None and row["attempt"] is None
@@ -972,7 +982,7 @@ async def test_response_summary_retried_request(
     try:
         capture_events.clear()
         resp = await client.post(
-            "/federated/v1/chat/completions",
+            "/api/federated/v1/chat/completions",
             headers=auth_header(USER_TOKEN),
             json=_CHAT,
         )
@@ -1023,7 +1033,7 @@ async def test_response_summary_streaming_success(
 
     async with client.stream(
         "POST",
-        "/federated/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
         headers=auth_header(USER_TOKEN),
         json={**_CHAT, "stream": True},
     ) as resp:
@@ -1053,7 +1063,7 @@ async def test_response_summary_broken_stream(
         with pytest.raises(Exception):
             async with client.stream(
                 "POST",
-                "/federated/v1/chat/completions",
+                "/api/federated/v1/chat/completions",
                 headers=auth_header(USER_TOKEN),
                 json={**_CHAT, "stream": True},
             ) as resp:
@@ -1101,7 +1111,7 @@ async def _run_middleware(fail_after_start: bool) -> None:
     async def send(message: Any) -> None:
         pass
 
-    scope = {"type": "http", "path": "/federated/v1/chat/completions"}
+    scope = {"type": "http", "path": "/api/federated/v1/chat/completions"}
     with pytest.raises(RuntimeError):
         await ResponseLogMiddleware(app)(scope, receive, send)
 
@@ -1150,7 +1160,7 @@ def no_usage_log(
 async def _stream_chat(client: httpx.AsyncClient) -> bytes:
     async with client.stream(
         "POST",
-        "/federated/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
         headers=auth_header(USER_TOKEN),
         json={**_CHAT, "stream": True},
     ) as resp:
@@ -1267,8 +1277,8 @@ async def test_client_disconnect_without_usage_logs_warning(
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": "/federated/v1/chat/completions",
-        "raw_path": b"/federated/v1/chat/completions",
+        "path": "/api/federated/v1/chat/completions",
+        "raw_path": b"/api/federated/v1/chat/completions",
         "query_string": b"",
         "root_path": "",
         "headers": [

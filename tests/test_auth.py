@@ -16,8 +16,9 @@ from first_gateway.apiserver.api import app
 from .fixtures.auth import ADMIN_TOKEN, INVALID_TOKEN, USER_TOKEN, auth_header
 
 
-async def test_health_is_public(client: httpx.AsyncClient) -> None:
-    resp = await client.get("/health")
+@pytest.mark.parametrize("path", ["/health", "/api/health"])
+async def test_health_is_public(client: httpx.AsyncClient, path: str) -> None:
+    resp = await client.get(path)
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok"}
 
@@ -44,12 +45,12 @@ async def test_health_open_to_authenticated_users_too(
 
 
 async def test_whoami_rejects_missing_credentials(client: httpx.AsyncClient) -> None:
-    resp = await client.get("/whoami")
+    resp = await client.get("/api/whoami")
     assert resp.status_code == 401
 
 
 async def test_whoami_rejects_invalid_token(client: httpx.AsyncClient) -> None:
-    resp = await client.get("/whoami", headers=auth_header(INVALID_TOKEN))
+    resp = await client.get("/api/whoami", headers=auth_header(INVALID_TOKEN))
     assert resp.status_code == 401
 
 
@@ -60,7 +61,7 @@ async def test_whoami_rejects_invalid_token(client: httpx.AsyncClient) -> None:
 async def test_whoami_returns_identity_for_authenticated_users(
     client: httpx.AsyncClient, token: str, username: str
 ) -> None:
-    resp = await client.get("/whoami", headers=auth_header(token))
+    resp = await client.get("/api/whoami", headers=auth_header(token))
     assert resp.status_code == 200
     assert resp.json()["username"] == username
 
@@ -68,7 +69,7 @@ async def test_whoami_returns_identity_for_authenticated_users(
 async def test_clusters_rejects_missing_credentials(
     client: httpx.AsyncClient,
 ) -> None:
-    resp = await client.get("/catalog/v1/clusters")
+    resp = await client.get("/api/catalog/v1/clusters")
     assert resp.status_code == 401
 
 
@@ -108,7 +109,7 @@ async def test_admin_whoami_on_control_server(
 async def test_clusters_allowed_for_any_user(
     client: httpx.AsyncClient, token: str
 ) -> None:
-    resp = await client.get("/catalog/v1/clusters", headers=auth_header(token))
+    resp = await client.get("/api/catalog/v1/clusters", headers=auth_header(token))
     assert resp.status_code == 200
     assert resp.json() == []
 
@@ -146,12 +147,14 @@ async def test_failed_introspection_does_not_overwrite_valid_cache(
 
     monkeypatch.setattr(globus_sdk.GroupsClient, "get_my_groups", flaky_get_my_groups)
 
-    slow = asyncio.create_task(client.get("/whoami", headers=auth_header(USER_TOKEN)))
+    slow = asyncio.create_task(
+        client.get("/api/whoami", headers=auth_header(USER_TOKEN))
+    )
     assert await asyncio.to_thread(entered.wait, 10)
 
     # The second request succeeds and caches a valid result.
     assert (
-        await client.get("/whoami", headers=auth_header(USER_TOKEN))
+        await client.get("/api/whoami", headers=auth_header(USER_TOKEN))
     ).status_code == 200
 
     # The first request now fails, and fails closed.
@@ -159,6 +162,6 @@ async def test_failed_introspection_does_not_overwrite_valid_cache(
     assert (await slow).status_code == 401
 
     # The valid cache entry survived the late failure.
-    resp = await client.get("/whoami", headers=auth_header(USER_TOKEN))
+    resp = await client.get("/api/whoami", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200
     assert calls == 2

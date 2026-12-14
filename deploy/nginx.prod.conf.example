@@ -94,7 +94,15 @@ server {
         proxy_read_timeout 300s;
     }
 
+    # Anything not published below stays a 404 here: the gateway's bare /health,
+    # /docs and /openapi.json are for on-host use.
     location / {
+        return 404;
+    }
+
+    # The gateway's public prefixes: the V2 API, and the V1 compatibility shim.
+    # No URI on proxy_pass, so the gateway sees the same path as the client.
+    location ~ ^/(api|resource_server)/ {
         limit_req zone=api_limit burst=50 nodelay;
 
         proxy_pass http://app_server;

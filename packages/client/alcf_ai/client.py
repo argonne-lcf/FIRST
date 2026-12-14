@@ -24,7 +24,7 @@ load_dotenv()
 INFERENCE_SERVICE = ServiceName.inference
 
 DEFAULT_BASE_URL = os.environ.get(
-    "inference_base_url", "https://inference-api.alcf.anl.gov"
+    "inference_base_url", "https://inference-api.alcf.anl.gov/api"
 )
 
 # Long prefills can be silent; keep connect/write/pool waits short while allowing

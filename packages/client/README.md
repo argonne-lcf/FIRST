@@ -47,7 +47,7 @@ Use the token with any OpenAI-compatible tool:
 
 ```bash
 curl -H "Authorization: Bearer $token" \
-  https://inference-api.alcf.anl.gov/federated/v1/models | jq
+  https://inference-api.alcf.anl.gov/api/federated/v1/models | jq
 ```
 
 ### Discovering models
@@ -425,7 +425,7 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 ### Official SDK clients
 
 ```python
-oai = client.openai            # openai.OpenAI bound to /federated/v1, reusing your auth
+oai = client.openai            # openai.OpenAI bound to /api/federated/v1, reusing your auth
 oai.chat.completions.create(model="openai/gpt-oss-120b", messages=[...])
 
 anthropic = client.anthropic   # requires `pip install anthropic`
@@ -434,8 +434,9 @@ anthropic.messages.create(model="openai/gpt-oss-120b", max_tokens=64, messages=[
 
 ## Using an alternate service URL
 
-The client defaults to <https://inference-api.alcf.anl.gov>.  Override it with:
+The client defaults to <https://inference-api.alcf.anl.gov/api>.  The URL includes the
+`/api` prefix.  Override it with:
 
 1. the `inference_base_url` environment variable (also read from `.env`),
-2. `alcf-ai --base-url http://localhost:8000 ...` on the command line, or
+2. `alcf-ai --base-url http://localhost:8000/api ...` on the command line, or
 3. `InferenceClient(base_url="...")` in Python.

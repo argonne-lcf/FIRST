@@ -185,16 +185,16 @@ class FakeGateway:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.routes: dict[str, httpx.Response | Handler] = {
-            "GET /catalog/v1/models": httpx.Response(200, json=CATALOG_MODELS),
-            "GET /catalog/v1/deployments/pilot": httpx.Response(
+            "GET /api/catalog/v1/models": httpx.Response(200, json=CATALOG_MODELS),
+            "GET /api/catalog/v1/deployments/pilot": httpx.Response(
                 200,
                 json=[d for m in CATALOG_MODELS for d in m["pilot_deployments"]],
             ),
-            "GET /catalog/v1/deployments/static": httpx.Response(
+            "GET /api/catalog/v1/deployments/static": httpx.Response(
                 200,
                 json=[d for m in CATALOG_MODELS for d in m["static_deployments"]],
             ),
-            "GET /whoami": httpx.Response(
+            "GET /api/whoami": httpx.Response(
                 200,
                 json={
                     "id": "uuid-1",
@@ -231,7 +231,7 @@ def gateway() -> FakeGateway:
 @pytest.fixture
 def sdk_client(gateway: FakeGateway) -> InferenceClient:
     return InferenceClient(
-        base_url="http://gateway.test",
+        base_url="http://gateway.test/api",
         transport=httpx.MockTransport(gateway),
         auth=None,
     )

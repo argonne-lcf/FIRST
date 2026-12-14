@@ -18,7 +18,7 @@ uv run python -m tests.load mock-upstream --port 9000
 
   | Target | URL |
   | --- | --- |
-  | V2 chat | `https://<v2>/federated/v1/chat/completions` |
+  | V2 chat | `https://<v2>/api/federated/v1/chat/completions` |
   | V1 chat | `https://<v1>/resource_server/<cluster>/<framework>/v1/chat/completions` |
   | V2 health | `https://<v2>/health` |
   | V1 health | `https://<v1>/resource_server/health` |
@@ -148,19 +148,19 @@ $run --name v2-health --url $V2/health --users 1,8,32,128,512
 $run --name v1-health --url $V1/resource_server/health --users 1,8,32,128,512
 
 # 7a. Gateway ceiling against the mock: raise users until req/s stops growing.
-$run --name v2-mock --url $V2/federated/v1/chat/completions --model loadtest/mock \
+$run --name v2-mock --url $V2/api/federated/v1/chat/completions --model loadtest/mock \
      --users 1,8,32,128,512,1024 --catalog-url $V2
 $run --name v1-mock --url $V1/resource_server/<cluster>/<fw>/v1/chat/completions \
      --model loadtest/mock --users 1,8,32,128,512,1024
 
 # 7b. The same through a real vLLM serving a tiny model with tiny input/output.
-$run --name v2-tiny --url $V2/federated/v1/chat/completions --model <tiny> \
+$run --name v2-tiny --url $V2/api/federated/v1/chat/completions --model <tiny> \
      --input-tokens 16 --output-tokens 4 --users 1,8,32,128,512 --catalog-url $V2
 
 # 8. Realistic model: repeat the sweep at each replica count you set by hand.
 for n in 1 2 4 8; do
   read -p "Scale <model> to $n replicas, wait until ready, press enter "
-  $run --name v2-real-${n}r --url $V2/federated/v1/chat/completions --model <model> \
+  $run --name v2-real-${n}r --url $V2/api/federated/v1/chat/completions --model <model> \
        --input-tokens 1024 --output-tokens 256 --users 4,8,16,32,64,128 \
        --duration 120 --warmup 30 --catalog-url $V2
 done
@@ -175,7 +175,7 @@ $run --name v1-globus --url $V1/resource_server/<cluster>/<fw>/v1/chat/completio
      --model <globus model> --input-tokens 1024 --output-tokens 256 --users 1,4,16
 
 # Streaming: many concurrent streams must all finish, with a steady token flow.
-$run --name v2-stream --stream --url $V2/federated/v1/chat/completions \
+$run --name v2-stream --stream --url $V2/api/federated/v1/chat/completions \
      --model <model> --input-tokens 1024 --output-tokens 256 --users 16,64,256 \
      --catalog-url $V2
 $run --name v1-globus-stream --stream --url $V1/resource_server/... --model <globus model> \

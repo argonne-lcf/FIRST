@@ -363,7 +363,7 @@ async def test_plan_apply_roundtrip_and_catalog_views(
     )
     assert response.status_code == 403
     response = await client.get(
-        "/catalog/v1/launch-templates", headers=auth_header(ADMIN_TOKEN)
+        "/api/catalog/v1/launch-templates", headers=auth_header(ADMIN_TOKEN)
     )
     assert response.status_code == 404
 

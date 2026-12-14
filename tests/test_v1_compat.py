@@ -326,7 +326,7 @@ async def test_cluster_models_v1_shape(
             "object": "model",
             "cluster": "sophia",
             "framework": "vllm",
-            # No display name set: falls back to the id, like /federated/v1/models.
+            # No display name set: falls back to the id, like /api/federated/v1/models.
             "display_name": "meta-llama/llama-3-8b",
             "capabilities": {
                 "tool_calling": {"supported": True},

@@ -36,13 +36,16 @@ def test_prometheus_serves_https_with_tls13_minimum() -> None:
     )
 
 
-def test_prometheus_optional_site_scrapes_are_unconfigured_by_default() -> None:
+def test_prometheus_site_scrapes_live_in_fragments() -> None:
     prometheus = _config("deploy", "prometheus.yml")
     assert prometheus["scrape_config_files"] == ["/etc/prometheus/scrape.d/*.yml"]
     assert "pilot-node-tara" not in {
         job["job_name"] for job in prometheus["scrape_configs"]
     }
-    assert not list((ROOT / "deploy" / "prometheus-scrape.d").glob("*.yml"))
+    fragments = sorted((ROOT / "deploy" / "prometheus-scrape.d").glob("*.yml"))
+    assert [path.name for path in fragments] == ["tara-pilot-node.yml"]
+    tara = _config("deploy", "prometheus-scrape.d", "tara-pilot-node.yml")
+    assert [job["job_name"] for job in tara["scrape_configs"]] == ["pilot-node-tara"]
 
 
 OVERLAYS = [

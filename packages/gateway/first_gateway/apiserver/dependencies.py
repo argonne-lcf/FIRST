@@ -11,6 +11,7 @@ from first_common.schema.auth import UserAuthEvent
 from first_common.schema.resources.spec import AccessGroupSpec
 from first_common.schema.structured_logs import RequestLog
 
+from ..api_paths import API_PREFIX, V1_COMPAT_PREFIX
 from ..database.redis.pubsub import RedisPubSub as _RedisPubSub
 from ..database.redis.repo import RedisRepo as _RedisRepo
 from ..database.redis.router_config import RouterConfig as _RouterConfig
@@ -68,7 +69,11 @@ RedisPubSub = Annotated[_RedisPubSub, Depends(get_redis_pubsub)]
 
 # Route prefixes of the inference routers (routes/inference.py, v1_compat.py).
 # Only these requests have their bodies logged and spilled to disk when large.
-_INFERENCE_PATH_PREFIXES = ("/federated/", "/deployments/", "/resource_server/")
+_INFERENCE_PATH_PREFIXES = (
+    f"{API_PREFIX}/federated/",
+    f"{API_PREFIX}/deployments/",
+    f"{V1_COMPAT_PREFIX}/",
+)
 
 
 async def get_auth_user(

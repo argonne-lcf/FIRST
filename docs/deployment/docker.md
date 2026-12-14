@@ -257,7 +257,7 @@ Set `.env` at the repo root:
 ```ini
 COMPOSE_FILE=deploy/compose.yaml:deploy/compose.dev.yaml
 COMPOSE_PROJECT_NAME=first
-inference_base_url=http://localhost:8000
+inference_base_url=http://localhost:8000/api
 ```
 
 ```bash

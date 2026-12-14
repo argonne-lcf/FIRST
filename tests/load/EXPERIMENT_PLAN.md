@@ -346,7 +346,7 @@ GPUs per replica, `max_backend_concurrency` 64); `openai/gpt-oss-20b` on Tara, 1
 / 256 out (1 GPU per replica, `max_backend_concurrency` 32). V1 runs add
 `--catalog-model <same name>`.
 
-**Routes.** V2 chat `$V2/federated/v1/chat/completions`; V1 chat on the same Tara
+**Routes.** V2 chat `$V2/api/federated/v1/chat/completions`; V1 chat on the same Tara
 replicas `$V1/resource_server/tara/api/v1/chat/completions`; V1 Globus on Sophia
 `$V1/resource_server/sophia/vllm/v1/chat/completions`; health `$V2/health`,
 `$V1/resource_server/health`.

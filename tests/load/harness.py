@@ -309,7 +309,7 @@ class ReplicaPoller:
 
     def sample(self) -> dict[str, int] | None:
         try:
-            resp = self.client.get("/catalog/v1/models")
+            resp = self.client.get("/api/catalog/v1/models")
             resp.raise_for_status()
             entry = next(
                 m
@@ -318,7 +318,9 @@ class ReplicaPoller:
             )
             ready = desired = 0
             for dep in entry["pilot_deployments"]:
-                detail = self.client.get(f"/catalog/v1/deployments/pilot/{dep['name']}")
+                detail = self.client.get(
+                    f"/api/catalog/v1/deployments/pilot/{dep['name']}"
+                )
                 detail.raise_for_status()
                 ready += detail.json()["replica_counts"].get("ready", 0)
                 desired += dep["desired_replicas"]
