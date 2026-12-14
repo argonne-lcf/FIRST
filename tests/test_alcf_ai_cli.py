@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 import click
@@ -176,6 +177,11 @@ def admin_run(
     from first_gateway.admin import cli as admin_cli
     from first_gateway.admin.client import AdminClient
 
+    # The admin API is a separate loopback server, without the public /api prefix.
+    for key, response in list(gateway.routes.items()):
+        if key.startswith("GET /api/catalog/"):
+            gateway.routes[key.replace("/api/", "/", 1)] = response
+
     def fake_client(*_: Any) -> AdminClient:
         client = AdminClient.__new__(AdminClient)
         httpx.Client.__init__(
@@ -206,21 +212,21 @@ def test_admin_catalog_commands_show_full_resources(
         "metis/google/gemma-4-31B-it"
     ]
 
-    gateway.routes[
-        "GET /api/catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
-    ] = httpx.Response(200, json=gateway_pilot_detail())
+    gateway.routes["GET /catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"] = (
+        httpx.Response(200, json=gateway_pilot_detail())
+    )
     out = admin_run("deployments", "get", "sophia/openai/gpt-oss-120b")
     assert "Replicas" in out and "rep-1" in out and "job-1" in out
 
     out = admin_run("deployments", "get", "metis/google/gemma-4-31B-it")
     assert "StaticDeployment" in out and "In-flight requests" in out
 
-    gateway.routes["GET /api/catalog/v1/pilot-replicas/a~b/logs"] = httpx.Response(
+    gateway.routes["GET /catalog/v1/pilot-replicas/a~b/logs"] = httpx.Response(
         200, json="log tail"
     )
     assert "log tail" in admin_run("deployments", "logs", "a/b")
 
-    gateway.routes["GET /api/catalog/v1/clusters"] = httpx.Response(
+    gateway.routes["GET /catalog/v1/clusters"] = httpx.Response(
         200,
         json=[
             {
@@ -587,20 +593,34 @@ def test_embed_deployment_only(gateway: FakeGateway) -> None:
     assert gateway.last_json == {"model": "google/gemma-4-31B-it", "input": "a"}
 
 
+@pytest.fixture
+def fake_wait_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sleeping advances the clock, so `deployments wait` still times out."""
+    now = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(
+        "first_gateway.admin.catalog_cli.time",
+        SimpleNamespace(monotonic=lambda: now, sleep=sleep),
+    )
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 def test_admin_deployments_wait(
     gateway: FakeGateway,
     admin_run: Callable[..., str],
-    monkeypatch: pytest.MonkeyPatch,
+    fake_wait_clock: None,
     as_json: bool,
 ) -> None:
     from first_gateway.admin.cli import cli as admin_cli
 
-    monkeypatch.setattr("first_gateway.admin.catalog_cli.time.sleep", lambda _: None)
     detail = gateway_pilot_detail()  # one ready replica
-    gateway.routes[
-        "GET /api/catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
-    ] = httpx.Response(200, json=detail)
+    gateway.routes["GET /catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"] = (
+        httpx.Response(200, json=detail)
+    )
     out = admin_run("deployments", "wait", "sophia/openai/gpt-oss-120b")
     assert "rep-1" in out
 
@@ -631,16 +651,15 @@ def test_admin_deployments_wait(
 def test_admin_deployments_wait_retries_transient_errors(
     gateway: FakeGateway,
     admin_run: Callable[..., str],
-    monkeypatch: pytest.MonkeyPatch,
+    fake_wait_clock: None,
     as_json: bool,
 ) -> None:
     from first_gateway.admin.cli import cli as admin_cli
 
-    monkeypatch.setattr("first_gateway.admin.catalog_cli.time.sleep", lambda _: None)
     detail = gateway_pilot_detail()
     for r in detail["replicas"]:
         r["state"] = "error"
-    route = "GET /api/catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
+    route = "GET /catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
     responses: Iterator[httpx.Response | Exception] = iter(
         [
             httpx.ConnectError("gateway restarting"),
