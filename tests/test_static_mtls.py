@@ -286,7 +286,6 @@ async def test_backend_client_presents_client_cert(
     certs: CertSet,
     upstream: str,
 ) -> None:
-    monkeypatch.setattr(bcm, "CLOSE_GRACE_SEC", 0)
     monkeypatch.setattr(bcm, "CONNECT_RETRY_DELAY_SEC", 0)
     manager = bcm.BackendClientManager(Settings())
     try:

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import socket
 from unittest.mock import AsyncMock, Mock
 
@@ -7,16 +8,18 @@ import aiohttp
 import pytest
 from aiohttp import web
 from fastapi.responses import StreamingResponse
+from starlette.datastructures import Headers
 
-from first_common.schema.endpoints.base import SESSION_HEADER
-from first_common.schema.endpoints.generic import (
-    TASK_USER_ID_HEADER,
-    GenericTaskPayload,
-)
+from first_common.schema.endpoints.base import SESSION_HEADER, UPSTREAM_USER_ID_HEADER
+from first_common.schema.endpoints.generic import GenericTaskPayload
 from first_common.schema.endpoints.llm import OpenAIChatCompletionsPayload
 from first_common.schema.endpoints.token_estimation import TokenEstimate
 from first_gateway.apiserver import backend_client_manager as bcm
-from first_gateway.apiserver.inference import InferenceService, _UpstreamFailure
+from first_gateway.apiserver.inference import (
+    InferenceService,
+    _session_id,
+    _UpstreamFailure,
+)
 from first_gateway.database.redis.router_config import (
     BackendConfig,
     DeploymentConfig,
@@ -65,29 +68,130 @@ def _config(model_url: str) -> RouterConfig:
     )
 
 
-async def test_recreated_client_stays_open_for_grace_period(
-    pilot_mtls_settings: None, monkeypatch: pytest.MonkeyPatch
+async def _settled(client: bcm.BackendClient, in_flight: int) -> None:
+    async with asyncio.timeout(5):
+        while client.in_flight != in_flight:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("removed", [False, True])
+async def test_retired_client_drains_before_closing(
+    pilot_mtls_settings: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    removed: bool,
 ) -> None:
-    monkeypatch.setattr(bcm, "CLOSE_GRACE_SEC", 0)
+    """A URL swap (or removal) lets both a request still waiting for headers and
+    a stream in mid-response finish on the old client."""
+    caplog.set_level(logging.INFO, logger=bcm.__name__)
+    # Other tests configure app logging, which stops propagation to caplog
+    monkeypatch.setattr(logging.getLogger("first_gateway"), "propagate", True)
+    monkeypatch.setattr(bcm, "DRAIN_POLL_SEC", 0.01)
+    finish = asyncio.Event()
+
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        if request.path == "/unary":
+            await finish.wait()
+            return web.Response(text="done")
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"first,")
+        await finish.wait()
+        await resp.write(b"last")
+        return resp
+
+    url = (await fake.serve_backend(upstream)).base_url
     manager = bcm.BackendClientManager(Settings())
     try:
-        await manager.on_config_swap(_config("http://old/v1"))
+        await manager.on_config_swap(_config(url))
         old = manager.get("b1")
         assert old is not None
+        unary = asyncio.create_task(old.post("/unary", b"{}"))
+        stream = await old.post("/stream", b"{}")
+        await _settled(old, 2)
 
-        await manager.on_config_swap(_config("http://new/v1"))
+        swapped = RouterConfig(version=2) if removed else _config("http://new/v1")
+        await manager.on_config_swap(swapped)
         new = manager.get("b1")
-        assert new is not None and new is not old
-        assert new.base_url == "http://new/v1"
-        # In-flight requests holding the old client can still finish
-        closed_on_swap = old.is_closed
-        assert not closed_on_swap
+        if removed:
+            assert new is None
+        else:
+            assert new is not None and new.base_url == "http://new/v1"
+        await asyncio.sleep(0.1)
+        closed_while_busy = old.is_closed
+        assert not closed_while_busy
+        assert "Drain complete" not in caplog.text
 
+        finish.set()
+        assert await stream.read() == b"first,last"
+        async with await unary as response:
+            assert await response.text() == "done"
         await asyncio.gather(*bcm._background_tasks)
         assert old.is_closed
-        assert not new.is_closed
+        assert new is None or not new.is_closed
+        assert f"Drain complete for backend b1: {url} " in caplog.text
     finally:
+        finish.set()
         await manager.close_all()
+
+
+async def test_drain_gives_up_at_the_time_limit(
+    pilot_mtls_settings: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Other tests configure app logging, which stops propagation to caplog
+    monkeypatch.setattr(logging.getLogger("first_gateway"), "propagate", True)
+    monkeypatch.setattr(bcm, "DRAIN_POLL_SEC", 0.01)
+    monkeypatch.setattr(bcm, "DRAIN_TIMEOUT_SEC", 0.05)
+    finish = asyncio.Event()
+
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        await finish.wait()
+        return web.Response()
+
+    url = (await fake.serve_backend(upstream)).base_url
+    manager = bcm.BackendClientManager(Settings())
+    try:
+        await manager.on_config_swap(_config(url))
+        old = manager.get("b1")
+        assert old is not None
+        stuck = asyncio.create_task(old.post("/stuck", b"{}"))
+        await _settled(old, 1)
+        await manager.on_config_swap(_config("http://new/v1"))
+        await asyncio.gather(*bcm._background_tasks)
+        assert old.is_closed
+        assert f"closing {url} with 1 request(s) still in flight" in caplog.text
+        with pytest.raises(bcm.BACKEND_ERRORS):
+            await stuck
+    finally:
+        finish.set()
+        await manager.close_all()
+
+
+async def test_in_flight_ends_however_the_request_does() -> None:
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"chunk")
+        if request.path == "/endless":
+            await asyncio.sleep(30)
+        return resp
+
+    client = await fake.serve_backend(upstream)
+    abandoned = await client.post("/endless", b"{}")
+    assert client.in_flight == 1
+    abandoned.close()  # as when the caller disconnects
+    assert client.in_flight == 0
+
+    finished = await client.post("/stream", b"{}")
+    assert await finished.read() == b"chunk"  # read to the end, not closed
+    assert client.in_flight == 0
+
+    await client.aclose()
+    with pytest.raises(RuntimeError):  # failed before any response
+        await client.post("/stream", b"{}")
+    assert client.in_flight == 0
 
 
 @pytest.mark.parametrize("kind", ["static", "pilot"])
@@ -167,7 +271,9 @@ async def test_task_sends_caller_identity(monkeypatch: pytest.MonkeyPatch) -> No
     seen: list[tuple[str | None, bytes]] = []
 
     async def upstream(request: web.Request) -> web.StreamResponse:
-        seen.append((request.headers.get(TASK_USER_ID_HEADER), await request.read()))
+        seen.append(
+            (request.headers.get(UPSTREAM_USER_ID_HEADER), await request.read())
+        )
         return web.json_response({})
 
     model = _config("https://backend.example/v1").models[0]
@@ -182,14 +288,43 @@ async def test_task_sends_caller_identity(monkeypatch: pytest.MonkeyPatch) -> No
     assert "endpoint" not in json.loads(body)
 
 
-async def test_session_header_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        (
+            {
+                "thread-id": "t",
+                "session-id": "s",
+                "X-Claude-Code-Session-Id": "c",
+                "X-ALCF-Session-ID": "a",
+            },
+            "a",
+        ),
+        ({"thread-id": "t", "session-id": "s", "x-claude-code-session-id": "c"}, "c"),
+        ({"thread-id": "t", "session-id": "s"}, "s"),
+        ({"thread-id": "t"}, "t"),
+        # Empty values, e.g. from an unset $ALCF_SESSION_ID, are passed over.
+        ({"X-ALCF-Session-ID": "", "session-id": " ", "thread-id": "t"}, "t"),
+        ({"X-ALCF-Session-ID": ""}, None),
+        ({}, None),
+    ],
+)
+def test_session_id_header_precedence(
+    headers: dict[str, str], expected: str | None
+) -> None:
+    assert _session_id(Headers(headers)) == expected
+
+
+async def test_session_and_user_headers_are_forwarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen: list[tuple[str | None, str | None]] = []
 
     async def upstream(request: web.Request) -> web.StreamResponse:
         seen.append(
             (
                 request.headers.get(SESSION_HEADER),
-                request.headers.get(TASK_USER_ID_HEADER),
+                request.headers.get(UPSTREAM_USER_ID_HEADER),
             )
         )
         if (await request.json()).get("stream"):
@@ -218,9 +353,9 @@ async def test_session_header_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> N
     _ = [chunk async for chunk in response.body_iterator]
 
     assert seen == [
-        ("sess-42", None),
         ("sess-42", "user-uuid"),
-        ("sess-42", None),
+        ("sess-42", "user-uuid"),
+        ("sess-42", "user-uuid"),
     ]
 
 
