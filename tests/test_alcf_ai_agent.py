@@ -37,7 +37,7 @@ from first_common.schema.resources.read import ModelPublic
 from .fixtures.alcf_ai import CATALOG_MODELS, FakeGateway
 from .fixtures.alcf_ai import model as catalog_model
 
-BASE_URL = "http://gateway.test/"
+BASE_URL = "http://gateway.test/api/"
 
 
 @pytest.fixture(autouse=True)
@@ -606,10 +606,7 @@ def test_agent_configure_refuses_unparseable_config(
     monkeypatch: pytest.MonkeyPatch,
     content: str,
 ) -> None:
-    monkeypatch.setattr(cli_module, "InferenceClient", lambda *_: sdk_client)
-    monkeypatch.setattr(
-        "alcf_ai.commands.agent.get_access_token", lambda _service: "tok"
-    )
+    _prepare_agent_cli(sdk_client, monkeypatch)
     path = home / ".pi" / "agent" / "models.json"
     path.parent.mkdir(parents=True)
     path.write_text(content)
