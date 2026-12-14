@@ -6,7 +6,7 @@ from typing import Protocol
 
 import globus_sdk
 from fastapi.security import HTTPAuthorizationCredentials
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from first_common.errors import AccessDenied, Unauthorized
 from first_common.schema.auth import (
@@ -142,7 +142,20 @@ class GlobusAuthService:
             raise Unauthorized(f"Error: Could not recover user group memberships. {e}")
 
         # Return the introspection data along with the group (with empty error message)
-        return TokenIntrospectionResult(token_data=token_data, user_groups=user_groups)
+        try:
+            return TokenIntrospectionResult(
+                token_data=token_data, user_groups=user_groups
+            )
+        except ValidationError as e:
+            # Log which fields were unexpected, but not their values (user details)
+            problems = "; ".join(
+                f"{'.'.join(map(str, err['loc']))}: {err['type']}"
+                for err in e.errors(include_input=False, include_url=False)
+            )
+            log.error(f"Globus introspection response failed validation: {problems}")
+            raise Unauthorized(
+                "Globus returned a token introspection response in an unexpected format."
+            ) from None
 
     def check_globus_policies(
         self,

@@ -23,7 +23,9 @@ class GlobusAuthentication(TypedDict, total=False):
     """
 
     acr: str | None  # OIDC Authentication Context Class Reference
-    amr: list[str] | None  # OIDC Authentication Methods References
+    # OIDC Authentication Methods References.  The spec says list, but Globus
+    # relays whatever the IdP sent, and some send a bare string.
+    amr: list[str] | str | None
     idp: str  # UUID of the identity provider
     auth_time: int  # Unix timestamp of the authentication event
     custom_claims: dict[str, object]  # Provider-specific extras (e.g. RAS passport)

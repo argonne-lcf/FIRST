@@ -13,6 +13,7 @@ import pytest
 
 from first_gateway.apiserver.api import app
 
+from .fixtures import auth as auth_fixtures
 from .fixtures.auth import ADMIN_TOKEN, INVALID_TOKEN, USER_TOKEN, auth_header
 
 
@@ -165,3 +166,55 @@ async def test_failed_introspection_does_not_overwrite_valid_cache(
     resp = await client.get("/api/whoami", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200
     assert calls == 2
+
+
+def _patch_authentication(
+    monkeypatch: pytest.MonkeyPatch, **fields: Any
+) -> list[dict[str, Any]]:
+    """Add ``fields`` to the session's authentication record; returns the
+    introspection payloads served, one per call to Globus."""
+    real_introspection = auth_fixtures._introspection
+    served: list[dict[str, Any]] = []
+
+    def patched(user: dict[str, Any]) -> dict[str, Any]:
+        payload = real_introspection(user)
+        payload["session_info"]["authentications"][user["sub"]].update(fields)
+        served.append(payload)
+        return payload
+
+    monkeypatch.setattr(auth_fixtures, "_introspection", patched)
+    return served
+
+
+@pytest.mark.parametrize("amr", ["pwd", ["pwd", "mfa"], None])
+async def test_accepts_any_amr_shape(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, amr: Any
+) -> None:
+    """Some IdPs send ``amr`` as a bare string rather than a list."""
+    served = _patch_authentication(monkeypatch, amr=amr)
+    # The second request reads the result back from the cache.
+    for _ in range(2):
+        resp = await client.get("/api/whoami", headers=auth_header(USER_TOKEN))
+        assert resp.status_code == 200
+    assert len(served) == 1
+
+
+async def test_malformed_introspection_is_a_cached_401(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An unexpected Globus response is a 401, not a 500, and is cached so client
+    retries do not hit Globus each time.  The log names the field, not its value.
+    """
+    served = _patch_authentication(monkeypatch, auth_time="secret-value")
+    logged: list[str] = []
+    monkeypatch.setattr("first_gateway.apiserver.auth.log.error", logged.append)
+    for _ in range(2):
+        resp = await client.get("/api/whoami", headers=auth_header(USER_TOKEN))
+        assert resp.status_code == 401
+        assert "unexpected format" in resp.json()["error"]["message"]
+    assert len(served) == 1
+    assert len(logged) == 1
+    assert "auth_time: int_parsing" in logged[0]
+    assert "secret-value" not in logged[0]

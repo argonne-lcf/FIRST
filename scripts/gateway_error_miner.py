@@ -72,6 +72,11 @@ _FRAME_RE = re.compile(
     r'^\s*File "(?P<file>[^"]+)", line (?P<line>\d+), in (?P<func>.+)$'
 )
 _CARET_RE = re.compile(r"^\s*[\^~\s]+$")
+# Pydantic puts the failing fields on the lines after the exception line.
+_VALIDATION_RE = re.compile(r"\b\d+ validation errors? for ")
+_VALIDATION_MSG_RE = re.compile(r"^  \S.*\[type=\w+")
+_INPUT_VALUE_RE = re.compile(r"input_value=.*, input_type=")
+_MAX_VALIDATION_DETAILS = 5
 _GROUP_SEP_RE = re.compile(r"^\s*\+[-+ \d.]*(?:more exceptions)?[-+ ]*$")
 _GROUP_PIPE_RE = re.compile(r"^\s*\|\s?")
 # Problem lines in non-JSON output (Python warnings, crashes, worker exits).
@@ -241,8 +246,31 @@ class _Frame:
 class _Segment:
     frames: list[_Frame] = field(default_factory=list)
     exception: str = ""
+    details: list[str] = field(default_factory=list)  # pydantic "field: problem"
     chain: str = ""  # how this exception led to the next one in its chain
     subs: list[list[_Segment]] = field(default_factory=list)  # ExceptionGroup members
+
+
+def _validation_details(lines: list[str]) -> list[str]:
+    """Return "field: problem" for each error following a pydantic exception line.
+
+    Input values are dropped: they can hold user details or prompt text.
+    """
+    details: list[str] = []
+    loc = ""
+    for line in lines:
+        line = _GROUP_PIPE_RE.sub("", line, count=1)
+        if _VALIDATION_MSG_RE.match(line):
+            msg = _INPUT_VALUE_RE.sub("input_type=", line.strip())
+            details.append(f"{loc}: {msg}" if loc else msg)
+            loc = ""
+        elif line.startswith("    For further information"):
+            continue
+        elif line.strip() and not line.startswith(" ") and not loc:
+            loc = line.strip()
+        else:
+            break
+    return details
 
 
 def _parse_traceback(text: str) -> list[_Segment]:
@@ -291,6 +319,8 @@ def _parse_traceback(text: str) -> list[_Segment]:
             continue
         if not line.startswith(" ") and not cur.exception and cur.frames:
             cur.exception = stripped
+            if _VALIDATION_RE.search(stripped):
+                cur.details = _validation_details(lines[i:])
             if re.match(r"^[\w.]*ExceptionGroup\b", stripped):
                 group = cur
         # Other unindented lines: the log message the plain formatter prints
@@ -350,6 +380,11 @@ def condense_traceback(text: str) -> tuple[tuple[str, ...], list[str]]:
             else:
                 label = "caused by" if seg.chain == "caused" else "while handling"
                 out.append(f"{indent}↳ {label}: {exc}")
+            for detail in seg.details[:_MAX_VALIDATION_DETAILS]:
+                signature.append(normalize(detail, 120))
+                out.append(f"{indent}    {short(detail, 300)}")
+            if (extra := len(seg.details) - _MAX_VALIDATION_DETAILS) > 0:
+                out.append(f"{indent}    … {extra} more validation error(s)")
             show_frames(seg, indent, raise_site=(n == 0))
             # Identical group members (a fan-out failing the same way) once, counted.
             members: dict[tuple[str, ...], tuple[int, list[_Segment]]] = {}
