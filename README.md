@@ -32,7 +32,7 @@ The two planes meet in exactly one place: the **router configuration in Redis**.
 
 | Term | Meaning |
 |---|---|
-| **Endpoint** | A task-specific API route, such as `POST /federated/v1/chat/completions`. Endpoints describe the task, not the model. |
+| **Endpoint** | A task-specific API route, such as `POST /api/federated/v1/chat/completions`. Endpoints describe the task, not the model. |
 | **Model** | The canonical name users put in the request body (`{"model": "openai/gpt-oss-120b"}`). A Model also carries usage policy: who may access it and the per-user quotas. |
 | **Deployment** | A description of how backends for a model come to exist on a given **Cluster**. A model can have many deployments. |
 | **Backend** | One routable instance of a deployment, with a live URL the gateway can proxy traffic to. |
@@ -56,7 +56,7 @@ A request passes through a short pipeline in the API server and is then proxied 
 
 1. **Authenticate** the Globus token and **authorize** the user's groups against the model's access group.
 2. **Classify** the request. The body is parsed once to read `model`, `stream`, and the token limit, and the original bytes are kept for forwarding.
-3. **Route.** Choose candidate backends by weighted random selection across all of the model's deployments. Users can also pin a specific deployment with `/deployments/{slug}/v1/...`.
+3. **Route.** Choose candidate backends by weighted random selection across all of the model's deployments. Users can also pin a specific deployment with `/api/deployments/{slug}/v1/...`.
 4. **Admit.** One atomic Redis script checks the user's quotas, then backend capacity, and reserves a slot. A rejected request gets a retryable error with a `Retry-After` header, so stock SDKs back off on their own.
 5. **Proxy.** Bytes are forwarded unmodified and streamed back chunk for chunk. The gateway does not re-encode the OpenAI or Anthropic protocols; the inference engine owns the dialect. If the client disconnects, the upstream connection is closed and the GPU is freed.
 6. **Settle.** Token usage is read from the response stream, quota reservations are corrected to actual usage, and a structured usage record is emitted off the request path.
@@ -150,7 +150,7 @@ A pilot is one scheduler job that holds an allocation of GPU nodes. It is a pool
 
 - **Metrics.** Prometheus discovers scrape targets from the live router config, so every model backend on every cluster is scraped automatically alongside the API servers and controllers. One Grafana view covers the whole fleet.
 - **Usage and audit logs.** Each request produces one structured JSON event with user, model, deployment, backend, tokens in and out, time to first byte, and duration. Logs are shipped off the gateway host to object storage and an OLAP database for analytics and accounting.
-- **Catalog.** `/catalog/v1/...` and the `alcf-ai` CLI show models, deployments, replica states, and cold-start progress to users. Admin views add pilot jobs, GPU inventory, replica logs, and controller health.
+- **Catalog.** `/api/catalog/v1/...` and the `alcf-ai` CLI show models, deployments, replica states, and cold-start progress to users. Admin views add pilot jobs, GPU inventory, replica logs, and controller health.
 - **Alerting.** A health alerter watches clusters, deployments, pilot jobs, replicas, and the gateway's own dependencies, and posts debounced degradation and recovery notices to Slack.
 
 ## Repository layout
@@ -184,7 +184,7 @@ Or with any OpenAI-compatible tool:
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="https://inference-api.alcf.anl.gov/federated/v1",
+    base_url="https://inference-api.alcf.anl.gov/api/federated/v1",
     api_key=token,  # from: uvx alcf-tokens get-token inference
 )
 stream = client.chat.completions.create(

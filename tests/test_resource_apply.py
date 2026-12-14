@@ -316,7 +316,7 @@ async def test_list_access_groups_admin_and_user(
         "/catalog/v1/access-groups", headers=auth_header(ADMIN_TOKEN)
     )
     user_resp = await client.get(
-        "/catalog/v1/access-groups", headers=auth_header(USER_TOKEN)
+        "/api/catalog/v1/access-groups", headers=auth_header(USER_TOKEN)
     )
     assert admin_resp.status_code == 200
     assert user_resp.status_code == 200
@@ -379,7 +379,7 @@ async def test_list_and_get_cluster(
 ) -> None:
     # The gateway lists every cluster to ordinary users, as a public view
     user_list = await client.get(
-        "/catalog/v1/clusters", headers=auth_header(USER_TOKEN)
+        "/api/catalog/v1/clusters", headers=auth_header(USER_TOKEN)
     )
     assert user_list.status_code == 200
     [summary] = user_list.json()
@@ -403,7 +403,7 @@ async def test_list_and_get_cluster(
     assert user_detail.json()["error"]["code"] == "access_denied"
     for token in (USER_TOKEN, ADMIN_TOKEN):
         resp = await client.get(
-            "/catalog/v1/clusters/sophia", headers=auth_header(token)
+            "/api/catalog/v1/clusters/sophia", headers=auth_header(token)
         )
         assert resp.status_code == 404
 
@@ -423,9 +423,9 @@ async def test_user_filtered_out_when_no_access(
         return {o["name"] for o in resp.json()}
 
     for token in (USER_TOKEN, ADMIN_TOKEN):
-        assert await names(client, "/catalog/v1/models", token) == set()
-        assert await names(client, "/catalog/v1/deployments/pilot", token) == set()
-        assert await names(client, "/catalog/v1/deployments/static", token) == set()
+        assert await names(client, "/api/catalog/v1/models", token) == set()
+        assert await names(client, "/api/catalog/v1/deployments/pilot", token) == set()
+        assert await names(client, "/api/catalog/v1/deployments/static", token) == set()
     assert await names(control_client, "/catalog/v1/models", ADMIN_TOKEN) == {
         "meta-llama/llama-3-8b"
     }
@@ -435,7 +435,7 @@ async def test_get_pilot_deployment_forbidden_for_unauthorized_user(
     client: httpx.AsyncClient, baseline_plan: ResourceChangePlan
 ) -> None:
     resp = await client.get(
-        "/catalog/v1/deployments/pilot/sophia/pilot/llama-3-8b",
+        "/api/catalog/v1/deployments/pilot/sophia/pilot/llama-3-8b",
         headers=auth_header(USER_TOKEN),
     )
     assert resp.status_code == 403

@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 
 from first_common.schema.auth import UserAuthEvent
 
+from ...api_paths import API_PREFIX
 from ..dependencies import AuthUser, get_auth_user
 from ..router_config_manager import RouterConfigManager
 from . import catalog, inference, staging, v1_compat
@@ -20,7 +21,10 @@ auth = APIRouter(dependencies=[Depends(get_auth_user)])
 # controllers/control_server.py.
 
 
-@anon.get("/health")
+# Bare /health is for on-host probes (container, health alerter); NGINX publishes
+# only the prefixed one.
+@anon.get("/health", include_in_schema=False)
+@anon.get(f"{API_PREFIX}/health")
 async def health(request: Request) -> JSONResponse:
     """Health probe: 503 with a short public-safe reason when degraded."""
     manager = cast(RouterConfigManager, request.app.state.router_config_manager)
@@ -29,15 +33,20 @@ async def health(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
-@auth.get("/whoami", response_model=UserAuthEvent)
+# The public V2 API: every router here is served under /api.
+api = APIRouter(prefix=API_PREFIX)
+
+
+@api.get("/whoami", response_model=UserAuthEvent)
 async def whoami(user: AuthUser) -> UserAuthEvent:
     """Return the authenticated caller's identity."""
     return user
 
 
-auth.include_router(catalog.router)
-auth.include_router(inference.router)
-auth.include_router(staging.router)
+api.include_router(catalog.router)
+api.include_router(inference.router)
+api.include_router(staging.router)
+auth.include_router(api)
 
 # Temporary V1 (/resource_server) compatibility shim.
 anon.include_router(v1_compat.anon_router)

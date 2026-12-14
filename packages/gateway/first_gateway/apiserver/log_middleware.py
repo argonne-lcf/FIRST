@@ -43,6 +43,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from first_common.schema.structured_logs import ResponseLog
 
+from ..api_paths import API_PREFIX
 from .context import (
     RequestSummary,
     RequestTiming,
@@ -54,7 +55,7 @@ from .context import (
 from .metrics import HTTP_RESPONSES
 
 # Constant probe traffic; the only anonymous route worth suppressing.
-_SKIP_PATHS = {"/health"}
+_SKIP_PATHS = {"/health", f"{API_PREFIX}/health"}
 
 # A stamp further off than this is a clock or client artefact, not queueing.
 _MAX_QUEUE_SEC = 3600.0

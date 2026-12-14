@@ -89,7 +89,7 @@ def seeded_config() -> None:
 async def test_federated_models_filters_by_access(
     client: httpx.AsyncClient, seeded_config: None
 ) -> None:
-    resp = await client.get("/federated/v1/models", headers=auth_header(USER_TOKEN))
+    resp = await client.get("/api/federated/v1/models", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200
     data = resp.json()["data"]
 
@@ -109,7 +109,7 @@ async def test_models_list_is_openai_and_anthropic_shaped(
     client: httpx.AsyncClient, seeded_config: None
 ) -> None:
     """The listing is a superset of the OpenAI and Anthropic model-list shapes."""
-    resp = await client.get("/federated/v1/models", headers=auth_header(USER_TOKEN))
+    resp = await client.get("/api/federated/v1/models", headers=auth_header(USER_TOKEN))
     body = resp.json()
 
     # OpenAI list envelope + Anthropic pagination fields (always one page).
@@ -132,7 +132,7 @@ async def test_models_list_parses_with_openai_sdk(
 ) -> None:
     oai = AsyncOpenAI(
         api_key=USER_TOKEN,
-        base_url=f"{client.base_url}/federated/v1",
+        base_url=f"{client.base_url}/api/federated/v1",
         http_client=client,
     )
     [model] = [m async for m in oai.models.list()]
@@ -148,7 +148,9 @@ async def test_models_list_empty_page_ids() -> None:
 async def test_federated_models_display_name_defaults_to_id(
     client: httpx.AsyncClient, seeded_config: None
 ) -> None:
-    resp = await client.get("/federated/v1/models", headers=auth_header(ADMIN_TOKEN))
+    resp = await client.get(
+        "/api/federated/v1/models", headers=auth_header(ADMIN_TOKEN)
+    )
     assert resp.status_code == 200
     by_id = {m["id"]: m for m in resp.json()["data"]}
 
@@ -161,7 +163,7 @@ async def test_deployment_models_scoped_to_slug(
     client: httpx.AsyncClient, seeded_config: None
 ) -> None:
     resp = await client.get(
-        "/deployments/dep-open/v1/models", headers=auth_header(USER_TOKEN)
+        "/api/deployments/dep-open/v1/models", headers=auth_header(USER_TOKEN)
     )
     assert resp.status_code == 200
     assert [m["id"] for m in resp.json()["data"]] == ["open/model"]
@@ -171,7 +173,7 @@ async def test_deployment_models_unknown_slug_is_empty(
     client: httpx.AsyncClient, seeded_config: None
 ) -> None:
     resp = await client.get(
-        "/deployments/does-not-exist/v1/models", headers=auth_header(USER_TOKEN)
+        "/api/deployments/does-not-exist/v1/models", headers=auth_header(USER_TOKEN)
     )
     assert resp.status_code == 200
     assert resp.json()["data"] == []
@@ -180,5 +182,5 @@ async def test_deployment_models_unknown_slug_is_empty(
 async def test_models_requires_auth(
     client: httpx.AsyncClient, seeded_config: None
 ) -> None:
-    resp = await client.get("/federated/v1/models")
+    resp = await client.get("/api/federated/v1/models")
     assert resp.status_code == 401

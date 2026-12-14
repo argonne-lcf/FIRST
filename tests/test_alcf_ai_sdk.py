@@ -175,7 +175,7 @@ def test_stream_delta_per_dialect() -> None:
 def test_chat_completions_unary_posts_to_federated_route(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /federated/v1/chat/completions"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/chat/completions"] = httpx.Response(
         200, json={"choices": [{"message": {"content": "hi"}}]}
     )
     body = sdk_client.inference.chat_completions(
@@ -198,7 +198,7 @@ def test_chat_completions_unary_posts_to_federated_route(
 def test_deployment_scoped_routes_use_slug(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /deployments/sophia~openai~gpt-oss-120b/v1/messages"] = (
+    gateway.routes["POST /api/deployments/sophia~openai~gpt-oss-120b/v1/messages"] = (
         httpx.Response(200, json={"content": [{"type": "text", "text": "pinned"}]})
     )
     api = sdk_client.deployment("sophia/openai/gpt-oss-120b")
@@ -210,7 +210,7 @@ def test_deployment_scoped_routes_use_slug(
 def test_streaming_yields_events_and_sets_stream_flag(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /federated/v1/responses"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/responses"] = httpx.Response(
         200,
         content=sse(
             "response.created",
@@ -240,7 +240,9 @@ def test_streaming_yields_events_and_sets_stream_flag(
 def test_streaming_error_raises_typed_error(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /federated/v1/chat/completions"] = cold_start_response(eta=42)
+    gateway.routes["POST /api/federated/v1/chat/completions"] = cold_start_response(
+        eta=42
+    )
     with pytest.raises(ServiceUnavailable) as exc:
         list(sdk_client.inference.chat_completions("m", [], stream=True))
     status = StartupStatus.from_error(exc.value)
@@ -250,7 +252,7 @@ def test_streaming_error_raises_typed_error(
 def test_task_posts_generic_payload(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
         200, json={"result": {"scores": [0.9]}}
     )
     result = sdk_client.inference.task("facebook/sam3", "process", data_uri="x")
@@ -269,7 +271,7 @@ def test_sam3_wrapper_maps_to_task_and_decodes_labelmap(
     import gzip
 
     labelmap = base64.b64encode(gzip.compress(b"NUMPY-BYTES")).decode()
-    gateway.routes["POST /federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
         200,
         json={
             "result": {
@@ -292,7 +294,7 @@ def test_sam3_wrapper_maps_to_task_and_decodes_labelmap(
         "threshold": 0.3,
     }
 
-    gateway.routes["POST /federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
         200, json={"result_path": "/staging/out.results.tar"}
     )
     batch = sdk_client.sam3.submit_batch("/staging/in.tar", model="my/sam3")
@@ -304,7 +306,7 @@ def test_sam3_wrapper_maps_to_task_and_decodes_labelmap(
 def test_dinov3_wrapper_maps_to_task(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
         200, json={"mask_dir": "/staging/out/semantic_masks", "num_images": 3}
     )
     result = sdk_client.dinov3.submit("/staging/in", save_overlay=True, batch_size=8)
@@ -324,7 +326,7 @@ def test_staging_api(
     from alcf_ai import staging as staging_module
     from alcf_ai.transfer import TransferResult
 
-    gateway.routes["PUT /data/v1/staging"] = httpx.Response(
+    gateway.routes["PUT /api/data/v1/staging"] = httpx.Response(
         200,
         json={
             "collection_id": "coll",
@@ -365,13 +367,13 @@ def test_staging_api(
     assert calls[-1][1]["source_collection_id"] == "coll"
 
     # The staging area is fetched once and cached.
-    assert sum(r.url.path == "/data/v1/staging" for r in gateway.requests) == 1
+    assert sum(r.url.path == "/api/data/v1/staging" for r in gateway.requests) == 1
 
 
 def test_models_listing_and_catalog_lookup(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["GET /federated/v1/models"] = httpx.Response(
+    gateway.routes["GET /api/federated/v1/models"] = httpx.Response(
         200,
         json={
             "data": [
@@ -412,7 +414,7 @@ def test_warmup_polls_until_ready_and_reports_eta(
             )
         return httpx.Response(200, json={"choices": []})
 
-    gateway.routes["POST /federated/v1/chat/completions"] = chat
+    gateway.routes["POST /api/federated/v1/chat/completions"] = chat
     seen: list[StartupStatus] = []
     delays: list[float] = []
 
@@ -433,14 +435,16 @@ def test_warmup_polls_until_ready_and_reports_eta(
 def test_warmup_treats_saturated_503_as_ready(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /federated/v1/chat/completions"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/chat/completions"] = httpx.Response(
         503, content=error_body("service_unavailable", "Backend saturated.")
     )
     sdk_client.inference.warmup("openai/gpt-oss-120b", sleep=lambda _: None)
 
 
 def test_warmup_times_out(sdk_client: InferenceClient, gateway: FakeGateway) -> None:
-    gateway.routes["POST /federated/v1/chat/completions"] = cold_start_response(eta=300)
+    gateway.routes["POST /api/federated/v1/chat/completions"] = cold_start_response(
+        eta=300
+    )
     with pytest.raises(TimeoutError):
         sdk_client.inference.warmup(
             "openai/gpt-oss-120b", timeout=0, sleep=lambda _: None

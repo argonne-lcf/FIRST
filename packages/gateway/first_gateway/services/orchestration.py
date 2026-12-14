@@ -18,6 +18,7 @@ from first_common.schema.types import OverloadPolicy, UsageLimits
 from first_gateway.apiserver.auth import user_can_access_group
 from first_gateway.apiserver.dependencies import AuthUser
 
+from ..api_paths import API_PREFIX
 from ..database.redis.admission import (
     AdmissionController,
     AdmitResult,
@@ -364,11 +365,11 @@ def _format_notices(notices: dict[str, str]) -> str:
 # Retirement errors are 410s whose `message` must answer the user's question on
 # its own: chat UIs and coding agents surface only the message, never `info`.
 # Paths are relative to the gateway's base URL, hence the leading "...".
-FEDERATED_BASE_PATH = "/federated/v1"
+FEDERATED_BASE_PATH = f"{API_PREFIX}/federated/v1"
 
 
 def deployment_base_path(deployment_name: str) -> str:
-    return f"/deployments/{get_slug_from_name(deployment_name)}/v1"
+    return f"{API_PREFIX}/deployments/{get_slug_from_name(deployment_name)}/v1"
 
 
 def model_retired_error(model: ModelConfig) -> ModelRetired:

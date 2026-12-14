@@ -45,7 +45,7 @@ def run(*args: str, input: str | None = None) -> str:
 
 
 def _add_default_model(gateway: FakeGateway) -> None:
-    gateway.routes["GET /catalog/v1/models"] = httpx.Response(
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(
         200,
         json=[
             *CATALOG_MODELS,
@@ -96,14 +96,14 @@ def test_deployments_ls_and_get(gateway: FakeGateway) -> None:
     out = run("deployments", "ls", "--model", "google/gemma-4-31B-it")
     assert "sophia" not in out and "metis" in out
 
-    gateway.routes["GET /catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"] = (
-        httpx.Response(
-            200,
-            json={
-                **pilot_deployment("sophia/openai/gpt-oss-120b", "openai/gpt-oss-120b"),
-                "replica_counts": {"ready": 2, "unhealthy": 1},
-            },
-        )
+    gateway.routes[
+        "GET /api/catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
+    ] = httpx.Response(
+        200,
+        json={
+            **pilot_deployment("sophia/openai/gpt-oss-120b", "openai/gpt-oss-120b"),
+            "replica_counts": {"ready": 2, "unhealthy": 1},
+        },
     )
     out = run("deployments", "get", "sophia/openai/gpt-oss-120b")
     assert "2 ready, 1 unhealthy" in out
@@ -148,7 +148,7 @@ def test_catalog_models_are_public_views(sdk_client: InferenceClient) -> None:
 
 
 def test_clusters_ls(gateway: FakeGateway) -> None:
-    gateway.routes["GET /catalog/v1/clusters"] = httpx.Response(
+    gateway.routes["GET /api/catalog/v1/clusters"] = httpx.Response(
         200,
         json=[
             {
@@ -206,21 +206,21 @@ def test_admin_catalog_commands_show_full_resources(
         "metis/google/gemma-4-31B-it"
     ]
 
-    gateway.routes["GET /catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"] = (
-        httpx.Response(200, json=gateway_pilot_detail())
-    )
+    gateway.routes[
+        "GET /api/catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
+    ] = httpx.Response(200, json=gateway_pilot_detail())
     out = admin_run("deployments", "get", "sophia/openai/gpt-oss-120b")
     assert "Replicas" in out and "rep-1" in out and "job-1" in out
 
     out = admin_run("deployments", "get", "metis/google/gemma-4-31B-it")
     assert "StaticDeployment" in out and "In-flight requests" in out
 
-    gateway.routes["GET /catalog/v1/pilot-replicas/a~b/logs"] = httpx.Response(
+    gateway.routes["GET /api/catalog/v1/pilot-replicas/a~b/logs"] = httpx.Response(
         200, json="log tail"
     )
     assert "log tail" in admin_run("deployments", "logs", "a/b")
 
-    gateway.routes["GET /catalog/v1/clusters"] = httpx.Response(
+    gateway.routes["GET /api/catalog/v1/clusters"] = httpx.Response(
         200,
         json=[
             {
@@ -243,7 +243,7 @@ def test_whoami() -> None:
 
 
 def test_chat_streams_chat_completions_by_default(gateway: FakeGateway) -> None:
-    gateway.routes["POST /federated/v1/chat/completions"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/chat/completions"] = httpx.Response(
         200,
         content=sse(
             {"choices": [{"delta": {"reasoning_content": "thinking..."}}]},
@@ -269,7 +269,7 @@ def test_chat_streams_chat_completions_by_default(gateway: FakeGateway) -> None:
 
 def test_chat_falls_back_when_default_unavailable(gateway: FakeGateway) -> None:
     # gemma only supports chat/completions and sorts after facebook/sam3 (no chat).
-    gateway.routes["POST /federated/v1/chat/completions"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/chat/completions"] = httpx.Response(
         200, json={"choices": [{"message": {"content": "**bold** answer"}}]}
     )
     out = run("chat", "--no-stream", "hello", input="")
@@ -281,7 +281,7 @@ def test_chat_uses_shared_default_and_environment_precedence(
     gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _add_default_model(gateway)
-    gateway.routes["POST /federated/v1/chat/completions"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/chat/completions"] = httpx.Response(
         200, json={"choices": [{"message": {"content": "answer"}}]}
     )
 
@@ -294,7 +294,7 @@ def test_chat_uses_shared_default_and_environment_precedence(
 
 
 def test_chat_messages_dialect_and_json(gateway: FakeGateway) -> None:
-    gateway.routes["POST /federated/v1/messages"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/messages"] = httpx.Response(
         200, json={"content": [{"type": "text", "text": "yo"}], "usage": {}}
     )
     out = run(
@@ -320,7 +320,7 @@ def test_chat_messages_dialect_and_json(gateway: FakeGateway) -> None:
 
 
 def test_chat_responses_dialect_with_stdin_and_deployment(gateway: FakeGateway) -> None:
-    gateway.routes["POST /deployments/sophia~openai~gpt-oss-120b/v1/responses"] = (
+    gateway.routes["POST /api/deployments/sophia~openai~gpt-oss-120b/v1/responses"] = (
         httpx.Response(
             200,
             content=sse(
@@ -363,7 +363,7 @@ def test_chat_waits_through_cold_start(
             return cold_start_response(eta=20)
         return httpx.Response(200, json={"choices": [{"message": {"content": "warm"}}]})
 
-    gateway.routes["POST /federated/v1/chat/completions"] = chat
+    gateway.routes["POST /api/federated/v1/chat/completions"] = chat
     out = run("chat", "-m", "gpt-oss-120b", "--api", "chat", "--no-stream", "hi")
     assert "warm" in out and len(attempts) == 3
 
@@ -385,13 +385,13 @@ def test_models_warmup(gateway: FakeGateway) -> None:
             return resp
         return httpx.Response(200, json={"choices": []})
 
-    gateway.routes["POST /federated/v1/chat/completions"] = chat
+    gateway.routes["POST /api/federated/v1/chat/completions"] = chat
     out = run("models", "warmup", "gpt-oss-120b")
     assert "is ready" in out and len(attempts) == 2
 
 
 def test_embed(gateway: FakeGateway) -> None:
-    gateway.routes["POST /federated/v1/embeddings"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/embeddings"] = httpx.Response(
         200, json={"data": [{"embedding": [0.1, 0.2]}]}
     )
     out = run("embed", "-m", "emb", "a", "b")
@@ -413,7 +413,7 @@ def test_sam3_submit_image_cli(gateway: FakeGateway, tmp_path: Path) -> None:
     import base64
     import gzip
 
-    gateway.routes["POST /federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
         200,
         json={
             "input_image": "x.jpg",
@@ -483,7 +483,7 @@ def test_dinov3_submit_cli_stages_in_and_out(
     from alcf_ai import staging as staging_module
     from alcf_ai.transfer import TransferResult
 
-    gateway.routes["PUT /data/v1/staging"] = httpx.Response(
+    gateway.routes["PUT /api/data/v1/staging"] = httpx.Response(
         200,
         json={
             "collection_id": "coll",
@@ -492,7 +492,7 @@ def test_dinov3_submit_cli_stages_in_and_out(
             "principal": "u1",
         },
     )
-    gateway.routes["POST /federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
         200, json={"mask_dir": "/user-staging/u1/imgs-results/semantic_masks"}
     )
     transfers: list[dict[str, Any]] = []
@@ -560,7 +560,7 @@ def test_names_not_truncated_in_narrow_terminal(
 
 def test_chat_unquoted_prompt_and_deployment_only(gateway: FakeGateway) -> None:
     gateway.routes[
-        "POST /deployments/sophia~openai~gpt-oss-120b/v1/chat/completions"
+        "POST /api/deployments/sophia~openai~gpt-oss-120b/v1/chat/completions"
     ] = httpx.Response(
         200,
         json={"choices": [{"message": {"content": "hi"}}]},
@@ -580,9 +580,9 @@ def test_chat_unquoted_prompt_and_deployment_only(gateway: FakeGateway) -> None:
 
 
 def test_embed_deployment_only(gateway: FakeGateway) -> None:
-    gateway.routes["POST /deployments/metis~google~gemma-4-31B-it/v1/embeddings"] = (
-        httpx.Response(200, json={"data": []})
-    )
+    gateway.routes[
+        "POST /api/deployments/metis~google~gemma-4-31B-it/v1/embeddings"
+    ] = httpx.Response(200, json={"data": []})
     run("embed", "-d", "metis/google/gemma-4-31B-it", "a")
     assert gateway.last_json == {"model": "google/gemma-4-31B-it", "input": "a"}
 
@@ -598,9 +598,9 @@ def test_admin_deployments_wait(
 
     monkeypatch.setattr("first_gateway.admin.catalog_cli.time.sleep", lambda _: None)
     detail = gateway_pilot_detail()  # one ready replica
-    gateway.routes["GET /catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"] = (
-        httpx.Response(200, json=detail)
-    )
+    gateway.routes[
+        "GET /api/catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
+    ] = httpx.Response(200, json=detail)
     out = admin_run("deployments", "wait", "sophia/openai/gpt-oss-120b")
     assert "rep-1" in out
 
@@ -640,7 +640,7 @@ def test_admin_deployments_wait_retries_transient_errors(
     detail = gateway_pilot_detail()
     for r in detail["replicas"]:
         r["state"] = "error"
-    route = "GET /catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
+    route = "GET /api/catalog/v1/deployments/pilot/sophia/openai/gpt-oss-120b"
     responses: Iterator[httpx.Response | Exception] = iter(
         [
             httpx.ConnectError("gateway restarting"),

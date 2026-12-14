@@ -49,13 +49,13 @@ Non-LLM modalities are exposed via explicit task namespaces:
 /api/deployments/{slug}/v1/tasks
 ```
 
-Users can discover available resources via `/catalog/`:
+Users can discover available resources via `/api/catalog/`:
 
 ```
-/catalog/v1/models
-/catalog/v1/models/{name}
-/catalog/v1/deployments
-/catalog/v1/deployments/{slug}
+/api/catalog/v1/models
+/api/catalog/v1/models/{name}
+/api/catalog/v1/deployments
+/api/catalog/v1/deployments/{slug}
 ```
 
 The Control Plane APIs and operational APIs are restricted to admins:
@@ -69,6 +69,7 @@ The Control Plane APIs and operational APIs are restricted to admins:
 /control/v1/demand                    # model-level demand signals (autoscaler view)
 
 # ── Operational ────────────────────────────────────────────────
+/api/health                           # public; bare /health is for on-host probes
 /health  /healthz  /readyz  /metrics
 ```
 
@@ -402,7 +403,7 @@ time, and whether or not there is capacity to cold-start the backend.
 ### Discovery, Catalog & Observability
 
 - `/{scope}/v1/models`: OpenAI-shaped, ACL-filtered, snapshot-served.
-- `/catalog/v1/*`: full metadata: deployments with backend counts/states; snapshot + selected `rt:*`/`demand:*` reads.
+- `/api/catalog/v1/*`: full metadata: deployments with backend counts/states; snapshot + selected `rt:*`/`demand:*` reads.
 - Prometheus per worker: request counts/latency by model/deployment/task, TTFB, inter-chunk latency, token counters, **admission rejects by reason (capacity vs each quota type)**,  demand gauges, translation-path counter (should trend → 0), snapshot version/age.
 - `/readyz` = snapshot loaded ∧ Redis reachable.
 

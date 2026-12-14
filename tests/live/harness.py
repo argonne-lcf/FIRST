@@ -42,7 +42,7 @@ RUNS_DIR = LIVE_DIR / ".runs"
 
 @dataclass(frozen=True)
 class LiveConfig:
-    base_url: str = os.environ.get("inference_base_url", "http://localhost:8000")
+    base_url: str = os.environ.get("inference_base_url", "http://localhost:8000/api")
     admin_base_url: str = os.environ.get("admin_base_url", "http://localhost:9100")
     redis_url: str = os.environ.get("LIVE_REDIS_URL") or _compose_redis_url()
     # RPM GCRA + max_user_concurrency (small, request-metered limits).

@@ -131,7 +131,7 @@ async def test_harness_through_gateway_to_mock_upstream(
         app.state.backend_client_manager._clients["static_deployment/dep-open"] = (
             BackendClient(f"{upstream}/v1")
         )
-        path = "/health" if mode == "health" else "/federated/v1/chat/completions"
+        path = "/health" if mode == "health" else "/api/federated/v1/chat/completions"
         cfg = StepConfig(
             url=gateway + path,
             mode=mode,

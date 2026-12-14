@@ -253,7 +253,7 @@ async def test_gateway_serves_no_replica_logs_and_holds_no_pilot_control_client(
     client: httpx.AsyncClient,
 ) -> None:
     resp = await client.get(
-        "/catalog/v1/pilot-replicas/rep/logs", headers=auth_header(ADMIN_TOKEN)
+        "/api/catalog/v1/pilot-replicas/rep/logs", headers=auth_header(ADMIN_TOKEN)
     )
     assert resp.status_code == 404
     assert not hasattr(app.state, "pilot_control_client")

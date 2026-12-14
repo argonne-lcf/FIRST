@@ -105,7 +105,7 @@ def test_configure_opencode_merges_into_existing_config(
 
     provider = config["provider"]["alcf-inference-service-federated"]
     assert provider["options"] == {
-        "baseURL": "http://gateway.test/federated/v1",
+        "baseURL": "http://gateway.test/api/federated/v1",
         "apiKey": "tok",
         "headers": {"X-ALCF-Session-ID": "{env:ALCF_SESSION_ID}"},
     }
@@ -227,7 +227,7 @@ def test_configure_codex_token_helper(
 def test_configure_pi(home: Path, models: list[AgentModel]) -> None:
     path = configure_pi(BASE_URL, "tok", models)
     provider = json.loads(path.read_text())["providers"]["alcf-inference-service"]
-    assert provider["baseUrl"] == "http://gateway.test/federated/v1"
+    assert provider["baseUrl"] == "http://gateway.test/api/federated/v1"
     assert provider["headers"] == {
         "X-ALCF-Session-ID": "!echo ${ALCF_SESSION_ID:-default}"
     }
@@ -244,7 +244,9 @@ def test_configure_pi_custom_provider_id(home: Path, models: list[AgentModel]) -
 
     providers = json.loads(path.read_text())["providers"]
     assert list(providers) == ["custom.example"]
-    assert providers["custom.example"]["baseUrl"] == "http://gateway.test/federated/v1"
+    assert (
+        providers["custom.example"]["baseUrl"] == "http://gateway.test/api/federated/v1"
+    )
 
 
 def _fake_catalog(version: str) -> tuple[dict[str, Any], str]:
@@ -377,7 +379,7 @@ def test_configure_claude(home: Path) -> None:
     assert config["apiKeyHelper"] == "/opt/bin/alcf-tokens get-token inference"
     assert config["env"] == {
         "FOO": "1",
-        "ANTHROPIC_BASE_URL": "http://gateway.test/federated",
+        "ANTHROPIC_BASE_URL": "http://gateway.test/api/federated",
         "ANTHROPIC_MODEL": "openai/gpt-oss-120b",
         "ANTHROPIC_DEFAULT_OPUS_MODEL": "openai/gpt-oss-120b",
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "openai/gpt-oss-120b",
@@ -502,7 +504,7 @@ def test_configure_opencode_v2_schema(home: Path, models: list[AgentModel]) -> N
     ]
     provider = config["providers"]["alcf-inference-service-federated"]
     assert provider["package"] == "@opencode/ai/providers/openai-compatible"
-    assert provider["settings"]["baseURL"] == "http://gateway.test/federated/v1"
+    assert provider["settings"]["baseURL"] == "http://gateway.test/api/federated/v1"
     assert provider["settings"]["apiKey"] == "alcf-ai-auto-refresh"
     assert provider["headers"] == {"X-ALCF-Session-ID": "{env:ALCF_SESSION_ID}"}
     assert set(provider["models"]) == {"openai/gpt-oss-120b", "google/gemma-4-31B-it"}
@@ -679,7 +681,7 @@ def test_configure_codex_default_profile_and_version_floor(
         (home / ".codex" / "alcf-openai-gpt-oss-120b.config.toml").read_text()
     )
     provider = model_profile["model_providers"]["alcf-inference-service"]
-    assert provider["base_url"] == "http://gateway.test/federated/v1"
+    assert provider["base_url"] == "http://gateway.test/api/federated/v1"
 
     with pytest.raises(typer.BadParameter, match="external profiles"):
         configure_codex(
@@ -773,7 +775,7 @@ def test_agent_run_opencode_uses_isolated_federated_config(
     config = json.loads(calls[0]["env"]["OPENCODE_CONFIG_CONTENT"])
     assert config["model"] == ("alcf-inference-service-federated/openai/gpt-oss-120b")
     provider = config["provider"]["alcf-inference-service-federated"]
-    assert provider["options"]["baseURL"] == "http://gateway.test/federated/v1"
+    assert provider["options"]["baseURL"] == "http://gateway.test/api/federated/v1"
     assert calls[0]["env"]["ALCF_SESSION_ID"] == "default"
     assert not (home / ".config" / "opencode" / "opencode.jsonc").exists()
 
@@ -826,7 +828,7 @@ def test_agent_run_codex_one_shot_and_responses_requirement(
     assert 'model_provider="alcf-inference-service"' in joined_args
     assert (
         "model_providers.alcf-inference-service.base_url="
-        '"http://gateway.test/federated/v1"'
+        '"http://gateway.test/api/federated/v1"'
     ) in joined_args
     assert calls[0]["env"]["ALCF_API_KEY"] == "tok"
     assert not (home / ".codex").exists()
@@ -863,7 +865,7 @@ def test_agent_run_codex_custom_provider_id(
     joined_args = "\n".join(calls[0]["args"])
     assert 'model_provider="custom.😀"' in joined_args
     assert (
-        'model_providers."custom.😀".base_url="http://gateway.test/federated/v1"'
+        'model_providers."custom.😀".base_url="http://gateway.test/api/federated/v1"'
         in joined_args
     )
 
@@ -986,7 +988,7 @@ def test_agent_run_aider_uses_federated_environment(
     )
     assert result.exit_code == 0, result.output
     assert calls[0]["args"] == ["aider", "--yes-always"]
-    assert calls[0]["env"]["OPENAI_API_BASE"] == "http://gateway.test/federated/v1"
+    assert calls[0]["env"]["OPENAI_API_BASE"] == "http://gateway.test/api/federated/v1"
     assert calls[0]["env"]["OPENAI_API_KEY"] == "tok"
     assert calls[0]["env"]["AIDER_MODEL"] == "openai/openai/gpt-oss-120b"
 
@@ -994,7 +996,7 @@ def test_agent_run_aider_uses_federated_environment(
 def _add_default_model(
     gateway: FakeGateway, extra_models: list[dict[str, Any]] | None = None
 ) -> None:
-    gateway.routes["GET /catalog/v1/models"] = httpx.Response(
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(
         200,
         json=[
             *CATALOG_MODELS,

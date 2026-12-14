@@ -33,7 +33,7 @@ COMPOSE_PROJECT_NAME=first
 
 # For convenience when using alcf-ai client against local docker compose stack:
 # (could also just specify --base-url)
-inference_base_url=http://localhost:8000
+inference_base_url=http://localhost:8000/api
 ```
 
 Secrets live in `.gitignore`d files, scoped per process so that the

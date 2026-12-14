@@ -1,5 +1,5 @@
 """
-Tests for the Globus data-staging service and its V2 route (/data/v1/staging).
+Tests for the Globus data-staging service and its V2 route (/api/data/v1/staging).
 The Globus TransferClient is mocked.
 """
 
@@ -104,7 +104,7 @@ async def test_staging_route_returns_area_for_caller(
     tc = _FakeTransferClient(existing_dir=False, existing_rule=False)
     monkeypatch.setattr(staging, "get_transfer_client", lambda _state: tc)
 
-    resp = await client.put("/data/v1/staging", headers=auth_header(USER_TOKEN))
+    resp = await client.put("/api/data/v1/staging", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["principal"] == "bbbbbbbb-0000-0000-0000-000000000002"
@@ -174,7 +174,7 @@ async def test_staging_route_uses_the_staging_client(
     monkeypatch.setattr(staging, "ClientCredentialsAuthorizer", fake_authorizer)
     monkeypatch.setattr(staging, "TransferClient", _TransferClientFactory)
 
-    resp = await client.put("/data/v1/staging", headers=auth_header(USER_TOKEN))
+    resp = await client.put("/api/data/v1/staging", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200, resp.text
     # One app client, from the staging settings, asking for Transfer only.
     assert app_clients == [("staging-app", "staging-secret")]
@@ -194,7 +194,7 @@ async def test_staging_route_503_without_staging_client(
 
     monkeypatch.setattr(staging, "ConfidentialAppAuthClient", no_globus)
 
-    for path in ("/data/v1/staging", "/resource_server/data/staging"):
+    for path in ("/api/data/v1/staging", "/resource_server/data/staging"):
         resp = await client.put(path, headers=auth_header(USER_TOKEN))
         assert resp.status_code == 503, resp.text
         assert "FIRST_DATA_STAGING_CLIENT_ID" in resp.text

@@ -17,7 +17,7 @@ from .test_pilot_job_observer import _insert_pilot_job, _seed_cluster
 
 async def _system_health(client: httpx.AsyncClient) -> dict[str, Any]:
     resp = await client.get(
-        "/catalog/v1/system-health", headers=auth_header(ADMIN_TOKEN)
+        "/api/catalog/v1/system-health", headers=auth_header(ADMIN_TOKEN)
     )
     assert resp.status_code == 200, resp.text
     return resp.json()  # type: ignore[no-any-return]

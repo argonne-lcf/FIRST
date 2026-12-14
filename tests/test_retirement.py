@@ -207,7 +207,7 @@ def _cross_model_config(*, private_target: bool = False) -> RouterConfig:
     "prefix",
     [
         "/resource_server/minerva/api/v1",
-        "/deployments/minerva~beam-1.0-bf16/v1",
+        "/api/deployments/minerva~beam-1.0-bf16/v1",
     ],
 )
 async def test_cross_model_retirement_before_dispatch(
@@ -380,10 +380,10 @@ def _error(resp: httpx.Response, status: int, code: str) -> dict[str, object]:
 @pytest.mark.parametrize(
     "path",
     [
-        "/federated/v1/chat/completions",
-        "/federated/v1/messages",
-        "/deployments/sophia~gone/v1/chat/completions",
-        "/deployments/never-existed/v1/chat/completions",
+        "/api/federated/v1/chat/completions",
+        "/api/federated/v1/messages",
+        "/api/deployments/sophia~gone/v1/chat/completions",
+        "/api/deployments/never-existed/v1/chat/completions",
         "/resource_server/sophia/vllm/v1/chat/completions",
     ],
 )
@@ -394,7 +394,7 @@ async def test_retired_model_is_gone_on_every_path(
     error = _error(await _chat(client, path, model), 410, "model_retired")
     assert error["message"] == (
         "Model 'gone' has been retired and is no longer available. Please switch "
-        "to a different model; GET .../federated/v1/models lists the models "
+        "to a different model; GET .../api/federated/v1/models lists the models "
         "available to you."
     )
 
@@ -403,26 +403,26 @@ async def test_pinned_retired_deployment_points_to_alternatives(
     client: httpx.AsyncClient, retirement_config: None
 ) -> None:
     resp = await _chat(
-        client, "/deployments/sophia~static~moved/v1/chat/completions", "moved"
+        client, "/api/deployments/sophia~static~moved/v1/chat/completions", "moved"
     )
     error = _error(resp, 410, "deployment_retired")
     assert error["message"] == (
         "Deployment 'sophia/static/moved' has been retired, but model 'moved' is "
         "still available. Change your client's base URL from "
-        ".../deployments/sophia~static~moved/v1 to .../federated/v1 to use any "
+        ".../api/deployments/sophia~static~moved/v1 to .../api/federated/v1 to use any "
         "available deployment automatically, or to one of: "
-        ".../deployments/metis~static~moved/v1."
+        ".../api/deployments/metis~static~moved/v1."
     )
     assert error["info"] == {
         "model": "moved",
         "retired_deployment": "sophia/static/moved",
         "retired_cluster": "sophia",
-        "federated_base_path": "/federated/v1",
+        "federated_base_path": "/api/federated/v1",
         "alternatives": [
             {
                 "deployment": "metis/static/moved",
                 "cluster": "metis",
-                "base_path": "/deployments/metis~static~moved/v1",
+                "base_path": "/api/deployments/metis~static~moved/v1",
             }
         ],
     }
@@ -432,18 +432,18 @@ async def test_pinned_retired_deployment_without_alternatives(
     client: httpx.AsyncClient, retirement_config: None
 ) -> None:
     resp = await _chat(
-        client, "/deployments/sophia~stranded/v1/chat/completions", "stranded"
+        client, "/api/deployments/sophia~stranded/v1/chat/completions", "stranded"
     )
     error = _error(resp, 410, "deployment_retired")
     assert "has no other deployment online right now" in str(error["message"])
-    assert ".../federated/v1" in str(error["message"])
+    assert ".../api/federated/v1" in str(error["message"])
 
 
 async def test_unknown_deployment_is_still_404(
     client: httpx.AsyncClient, retirement_config: None
 ) -> None:
     resp = await _chat(
-        client, "/deployments/never-existed/v1/chat/completions", "moved"
+        client, "/api/deployments/never-existed/v1/chat/completions", "moved"
     )
     _error(resp, 404, "not_found")
 
@@ -451,7 +451,7 @@ async def test_unknown_deployment_is_still_404(
 async def test_unknown_model_is_still_404(
     client: httpx.AsyncClient, retirement_config: None
 ) -> None:
-    resp = await _chat(client, "/federated/v1/chat/completions", "never-existed")
+    resp = await _chat(client, "/api/federated/v1/chat/completions", "never-existed")
     _error(resp, 404, "not_found")
 
 
@@ -465,7 +465,7 @@ async def test_v1_cluster_retired_points_to_other_clusters(
     assert error["message"] == (
         "Model 'moved' on cluster 'sophia' has been retired, but model 'moved' is "
         "still available. Change your client's base URL from "
-        ".../resource_server/sophia/api/v1 to .../federated/v1 to use any "
+        ".../resource_server/sophia/api/v1 to .../api/federated/v1 to use any "
         "available deployment automatically, or to one of: "
         ".../resource_server/metis/api/v1."
     )
@@ -485,7 +485,7 @@ async def test_openai_sdk_surfaces_retirement_message(
 ) -> None:
     oai = AsyncOpenAI(
         api_key=USER_TOKEN,
-        base_url=f"{client.base_url}/deployments/sophia~static~moved/v1",
+        base_url=f"{client.base_url}/api/deployments/sophia~static~moved/v1",
         http_client=client,
         max_retries=0,
     )
@@ -494,12 +494,12 @@ async def test_openai_sdk_surfaces_retirement_message(
     exc = exc_info.value
     assert exc.status_code == 410
     assert exc.code == "deployment_retired"
-    assert ".../federated/v1" in str(exc)
+    assert ".../api/federated/v1" in str(exc)
 
 
 async def test_retired_model_is_not_listed(
     client: httpx.AsyncClient, retirement_config: None
 ) -> None:
-    resp = await client.get("/federated/v1/models", headers=auth_header(USER_TOKEN))
+    resp = await client.get("/api/federated/v1/models", headers=auth_header(USER_TOKEN))
     assert resp.status_code == 200
     assert [m["id"] for m in resp.json()["data"]] == ["moved", "stranded"]

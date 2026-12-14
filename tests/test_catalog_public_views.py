@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from first_common.schema.types import ReplicaState
+from first_gateway.api_paths import API_PREFIX, V1_COMPAT_PREFIX
 from first_gateway.database.models import AccessGroup, PilotReplica
 
 from .fixtures.auth import ADMIN_TOKEN, USER_TOKEN, auth_header
@@ -81,11 +82,11 @@ ADMIN_ONLY_VALUES = [
 ]
 
 USER_ROUTES = [
-    "/catalog/v1/models",
-    "/catalog/v1/clusters",
-    "/catalog/v1/deployments/pilot",
-    f"/catalog/v1/deployments/pilot/{PILOT}",
-    "/catalog/v1/deployments/static",
+    "/api/catalog/v1/models",
+    "/api/catalog/v1/clusters",
+    "/api/catalog/v1/deployments/pilot",
+    f"/api/catalog/v1/deployments/pilot/{PILOT}",
+    "/api/catalog/v1/deployments/static",
 ]
 
 
@@ -154,7 +155,7 @@ async def test_gateway_serves_no_operational_detail(
 
 
 async def test_cluster_view(client: httpx.AsyncClient, baseline: None) -> None:
-    assert await get(client, "/catalog/v1/clusters", USER_TOKEN) == [
+    assert await get(client, "/api/catalog/v1/clusters", USER_TOKEN) == [
         {
             "kind": "Cluster",
             "name": "sophia",
@@ -165,7 +166,7 @@ async def test_cluster_view(client: httpx.AsyncClient, baseline: None) -> None:
 
 
 async def test_model_view(client: httpx.AsyncClient, baseline: None) -> None:
-    [model] = await get(client, "/catalog/v1/models", USER_TOKEN)
+    [model] = await get(client, "/api/catalog/v1/models", USER_TOKEN)
     assert model["name"] == "meta-llama/llama-3-8b"
     assert model["supported_endpoints"] == ["chat/completions", "completions"]
     assert model["limits"]["tpm"] > 0
@@ -177,7 +178,7 @@ async def test_model_view(client: httpx.AsyncClient, baseline: None) -> None:
 async def test_pilot_detail_counts_replicas(
     client: httpx.AsyncClient, baseline: None
 ) -> None:
-    detail = await get(client, f"/catalog/v1/deployments/pilot/{PILOT}", USER_TOKEN)
+    detail = await get(client, f"/api/catalog/v1/deployments/pilot/{PILOT}", USER_TOKEN)
     assert detail["replica_counts"] == {"ready": 2, "unhealthy": 1}
     assert detail["model_name"] == "meta-llama/llama-3-8b"
 
@@ -229,13 +230,31 @@ async def test_gateway_openapi_documents_only_public_views(
     resp = await client.get("/openapi.json")
     assert resp.status_code == 200
     paths = resp.json()["paths"]
-    assert not set(ADMIN_PATHS) & set(paths)
-    assert "/catalog/v1/models" in paths
+    assert not {p + a for p in ("", API_PREFIX) for a in ADMIN_PATHS} & set(paths)
+    assert f"{API_PREFIX}/catalog/v1/models" in paths
     schemas = resp.json()["components"]["schemas"]
     assert {"ClusterPublic", "ModelPublic", "PilotDeploymentPublicDetail"} <= set(
         schemas
     )
     assert not {"ClusterSummary", "ModelSummary", "PilotReplica"} & set(schemas)
+
+
+def test_every_public_route_is_under_a_published_prefix() -> None:
+    """NGINX publishes /api/ and /resource_server/ as whole prefixes. Anything
+    else (bare /health, the generated docs) is reachable on the host only."""
+    from first_gateway.apiserver.api import app
+
+    paths = {getattr(r, "path", repr(r)) for r in app.routes}
+    unpublished = {
+        p for p in paths if not p.startswith((f"{API_PREFIX}/", f"{V1_COMPAT_PREFIX}/"))
+    }
+    assert unpublished == {
+        "/health",
+        "/openapi.json",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+    }
 
 
 async def test_admin_openapi_documents_full_views(
