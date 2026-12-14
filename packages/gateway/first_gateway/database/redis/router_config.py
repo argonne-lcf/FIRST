@@ -10,6 +10,7 @@ from first_common.schema.types import (
     MTLSClientConfig,
     OverloadPolicy,
     RouterParams,
+    UpstreamAffinityPolicy,
     UsagePolicy,
 )
 
@@ -24,6 +25,8 @@ class BackendConfig(BaseModel):
     api_key: str | None
     # Client certificate set for static upstreams that require mutual TLS
     mtls: MTLSClientConfig | None = None
+    # Contains an environment secret reference, never the resolved secret.
+    upstream_affinity: UpstreamAffinityPolicy | None = None
 
 
 class DeploymentConfig(BaseModel):

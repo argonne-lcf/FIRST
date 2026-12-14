@@ -6,15 +6,20 @@ reconcile errors, logs) that the public catalog on the gateway leaves out.
 Served only by the loopback-only control server, behind admin authentication.
 """
 
+import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from typing import Annotated, Any, cast
+from unittest.mock import MagicMock
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Request
+from httpx import Client, HTTPError, Timeout
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from first_common.errors import BadPilotRequest, FirstError
+from first_common.health import perform_health_check
 from first_common.schema.base_scheduler import SchedulerJobState
 from first_common.schema.resources.read import (
     AccessGroup,
@@ -32,12 +37,20 @@ from first_common.schema.resources.read import (
     StaticDeploymentDetail,
     SystemHealth,
 )
-from first_common.schema.types import PilotConfig, ReplicaState
+from first_common.schema.resources.spec import StaticDeploymentSpec
+from first_common.schema.types import (
+    HealthCheckResult,
+    MTLSClientConfig,
+    PilotConfig,
+    ReplicaState,
+)
 
 from ...apiserver.dependencies import AppState, DbSession, RedisRepo
 from ...database import models as db
 from ...database.redis.router_config import RouterConfig
 from ...services.pilot_control import PilotControlClient
+from ...services.static_handover import GatewayActivity, HandoverError
+from ..workers.health_observer import HealthObserver
 
 router = APIRouter(prefix="/catalog/v1")
 
@@ -108,6 +121,122 @@ async def list_static_deployments(
     return [
         StaticDeploymentDetail.merge(sd, runtime=rt) for sd, rt in zip(rows, runtimes)
     ]
+
+
+async def _static_checked(
+    name: str, uid: int, sess: AsyncSession
+) -> db.StaticDeployment:
+    deployment = await db.StaticDeployment.get_by_name(sess, name)
+    if deployment.uid != uid:
+        raise HandoverError(f"{name} UID changed; refresh before continuing")
+    return deployment
+
+
+@router.get(
+    "/deployments/static/{name:path}/fresh-health", response_model=dict[str, bool]
+)
+async def fresh_static_health(
+    name: str, uid: int, sess: DbSession
+) -> dict[str, bool]:
+    """Bounded, uncached health check; this never writes the debounced status."""
+    deployment = await _static_checked(name, uid, sess)
+    if not deployment.mtls:
+        raise HandoverError("fresh handover evidence requires an mTLS StaticDeployment")
+    params = StaticDeploymentSpec.model_validate(deployment).health_check.model_copy(
+        update={
+            "attempts_per_check": 1,
+            "attempt_delay": 0,
+            "connect_timeout": 3,
+            "read_timeout": 10,
+        }
+    )
+    observer = HealthObserver("handover", MagicMock(), MagicMock())
+    try:
+        outcome = await perform_health_check(observer._client_for(deployment), params)
+    except Exception:
+        return {"healthy": False}
+    finally:
+        observer.health_client.close()
+        for client in observer.mtls_clients.values():
+            client.close()
+    return {"healthy": outcome.result == HealthCheckResult.healthy}
+
+
+MAX_METRICS_BYTES = 1 << 20
+
+
+def _bounded_metrics(client: Client, metrics_url: str) -> str:
+    with client.stream("GET", metrics_url) as response:
+        if response.status_code != 200:
+            raise HandoverError("gateway observation failed")
+        content = bytearray()
+        for chunk in response.iter_bytes():
+            content.extend(chunk)
+            if len(content) > MAX_METRICS_BYTES:
+                raise HandoverError("gateway observation exceeded its output bound")
+        return content.decode("utf-8", errors="strict")
+
+
+def _read_metric(document: str, name: str, labels: str = "") -> int:
+    # Exact names and fixed labels only: no URI/model/user identity is exposed.
+    if not name.startswith("minerva_node_") or "\n" in labels or "\r" in labels:
+        raise HandoverError("invalid bounded gateway metric selector")
+    escape = re.escape(name)
+    match = re.search(rf"^{escape}{re.escape(labels)} ([0-9]+)$", document, re.M)
+    if match is None:
+        raise HandoverError(f"missing required bounded gateway metric {name}")
+    return int(match[1])
+
+
+@router.get(
+    "/deployments/static/{name:path}/gateway-activity", response_model=GatewayActivity
+)
+async def static_gateway_activity(
+    name: str, uid: int, metrics_url: str, sess: DbSession
+) -> GatewayActivity:
+    """Read exact, pinned login metrics using this deployment's mTLS identity."""
+    from urllib.parse import urlsplit
+
+    deployment = await _static_checked(name, uid, sess)
+    api = urlsplit(deployment.api_url)
+    target = urlsplit(metrics_url)
+    if api.hostname is None:
+        raise HandoverError("StaticDeployment has no verified upstream network identity")
+    expected_path = f"/nodes/{api.hostname.split('.', 1)[0]}/system/metrics"
+    if (
+        target.scheme != "https"
+        or target.hostname != api.hostname
+        or target.port != api.port
+        or target.path != expected_path
+        or target.query
+        or target.fragment
+        or target.username is not None
+        or not deployment.mtls
+    ):
+        raise HandoverError(
+            "gateway observation is not pinned to this deployment's login"
+        )
+    mtls = MTLSClientConfig.model_validate(deployment.mtls)
+    try:
+        with Client(
+            verify=mtls.ssl_context(), timeout=Timeout(5.0, connect=2.0)
+        ) as client:
+            text = await asyncio.to_thread(_bounded_metrics, client, metrics_url)
+        if _read_metric(text, "minerva_node_collector_fresh", '{collector="nginx_status"}') != 1:
+            raise HandoverError("gateway activity snapshot is stale")
+        activity = _read_metric(text, "minerva_node_nginx_active_inference_requests")
+        streams = _read_metric(text, "minerva_node_nginx_active_inference_streams")
+        if streams > activity:
+            raise HandoverError("inconsistent gateway request/stream counters")
+        return GatewayActivity(
+            active_requests=activity,
+            active_streams=streams,
+            tracker_generation=_read_metric(text, "minerva_node_nginx_active_tracker_generation"),
+            tracker_up=bool(_read_metric(text, "minerva_node_nginx_active_tracker_up")),
+            observed_at=datetime.now(timezone.utc),
+        )
+    except (OSError, HTTPError, UnicodeDecodeError):
+        raise HandoverError("bounded gateway observation failed") from None
 
 
 @router.get("/clusters", response_model=list[ClusterSummary])

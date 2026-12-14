@@ -403,6 +403,7 @@ class StaticDeployment(ResourceRow):
     api_url: Mapped[str]
     api_key: Mapped[str | None]
     mtls: Mapped[DictJsonbOrNone]
+    upstream_affinity: Mapped[DictJsonbOrNone]
     upstream_model_name: Mapped[str]
 
     router_params: Mapped[DictJsonb]

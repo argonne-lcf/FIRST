@@ -35,11 +35,13 @@ from .catalog_cli import (
     models_cli,
 )
 from .client import DEFAULT_BASE_URL, AdminClient
+from .handover_cli import cli as handover_cli
 
 logger = logging.getLogger(__name__)
 console = Console(stderr=True)
 
 cli = Typer(no_args_is_help=True)
+cli.add_typer(handover_cli, name="handover")
 
 for _name, _sub, _help in [
     ("models", models_cli, "Inspect Models in full"),

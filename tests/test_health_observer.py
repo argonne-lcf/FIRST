@@ -70,14 +70,14 @@ async def _seed_parents(sess: AsyncSession) -> None:
     await sess.flush()
 
 
-def _static(name: str, health: str, *, debounce: int = 2) -> StaticDeployment:
+def _static(name: str, health: str, *, debounce: int = 2, weight: int = 1) -> StaticDeployment:
     return StaticDeployment(
         name=name,
         cluster_name="cl",
         model_name="mdl",
         api_url="http://localhost:8080",
         upstream_model_name="llama",
-        router_params={},
+        router_params={"weight": weight},
         health_check={"url": "http://localhost:8080/health", "debounce": debounce},
         prometheus_scrape_interval_sec=30,
         health=health,
@@ -131,6 +131,39 @@ async def test_static_deployment_health_transition(
     async with db() as sess:
         dep = (await sess.scalars(select(StaticDeployment))).one()
     assert dep.health == HealthCheckResult.healthy.value
+
+
+async def test_zero_weight_static_deployment_is_observed_but_not_selected(
+    db: async_sessionmaker[AsyncSession],
+    redis: Redis,
+) -> None:
+    from first_gateway.controllers.workers.router_config_observer import (
+        RouterConfigObserver,
+    )
+    from first_gateway.database.redis.router_config import ModelConfig
+    from first_gateway.services.orchestration import get_shuffled_backends
+
+    async with db.begin() as sess:
+        await _seed_parents(sess)
+        sess.add(_static("standby", HealthCheckResult.unknown.value, weight=0))
+
+    observer = _observer(db, redis)
+    checked = AsyncMock(return_value=HealthCheckOutcome(HealthCheckResult.healthy))
+    with patch(_PATCH_TARGET, checked):
+        await observer._poll()
+    checked.assert_awaited_once()
+    async with db() as sess:
+        dep = (await sess.scalars(select(StaticDeployment))).one()
+        assert dep.health == HealthCheckResult.healthy.value
+        [deployment] = RouterConfigObserver._build_deployments([], [dep], {})
+        model = ModelConfig(
+            name="mdl", aliases=[], allowed_groups=[], allowed_domains=[],
+            supported_endpoints=["chat"],
+            usage_limits={},  # type: ignore[arg-type]
+            overload={},  # type: ignore[arg-type]
+            deployments=[deployment],
+        )
+        assert get_shuffled_backends(model) == []
 
 
 async def test_unhealthy_debounced(

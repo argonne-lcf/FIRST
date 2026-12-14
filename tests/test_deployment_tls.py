@@ -36,13 +36,18 @@ def test_prometheus_serves_https_with_tls13_minimum() -> None:
     )
 
 
-def test_prometheus_optional_site_scrapes_are_unconfigured_by_default() -> None:
+def test_prometheus_only_the_reviewed_tara_site_scrape_is_configured() -> None:
     prometheus = _config("deploy", "prometheus.yml")
     assert prometheus["scrape_config_files"] == ["/etc/prometheus/scrape.d/*.yml"]
     assert "pilot-node-tara" not in {
         job["job_name"] for job in prometheus["scrape_configs"]
     }
-    assert not list((ROOT / "deploy" / "prometheus-scrape.d").glob("*.yml"))
+    # f6dc3cd added this reviewed Tara scrape without updating the former
+    # empty-directory assertion. Keep a strict allowlist, not an unrestricted
+    # site-scrape directory, and do not change Tara's deployment here.
+    assert [
+        path.name for path in (ROOT / "deploy" / "prometheus-scrape.d").glob("*.yml")
+    ] == ["tara-pilot-node.yml"]
 
 
 OVERLAYS = [

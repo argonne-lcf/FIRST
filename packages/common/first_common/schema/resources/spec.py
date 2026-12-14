@@ -28,6 +28,7 @@ from ..types import (
     RuntimeScriptContext,
     ScriptTemplateContext,
     SecretRef,
+    UpstreamAffinityPolicy,
     UsagePolicy,
     normalize_proxy_path,
     render_script,
@@ -202,6 +203,7 @@ class StaticDeploymentSpec(ResourceSpec):
     api_url: str
     api_key: SecretRef | None = None
     mtls: MTLSClientConfig | None = None
+    upstream_affinity: UpstreamAffinityPolicy | None = None
     upstream_model_name: str
 
     router_params: RouterParams = RouterParams()

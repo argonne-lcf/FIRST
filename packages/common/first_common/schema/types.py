@@ -50,6 +50,7 @@ RESOURCE_NAME_PATTERN = rf"^{_NAME_SEGMENT}(/{_NAME_SEGMENT})*$"
 
 # A path proxied to a model backend (e.g. "chat/completions", "metrics")
 _PROXY_PATH = re.compile(r"[a-zA-Z0-9._\-]+(/[a-zA-Z0-9._\-]+)*")
+_AFFINITY_HEADER = re.compile(r"^X-[A-Za-z0-9][A-Za-z0-9-]{0,126}$")
 
 
 def normalize_proxy_path(path: str) -> str:
@@ -133,6 +134,49 @@ class MTLSClientConfig(BaseModel):
 
 class MTLSLoadError(Exception):
     """An `MTLSClientConfig` file is missing, unreadable, or invalid."""
+
+
+class UpstreamAffinityPolicy(BaseModel):
+    """Opt-in request affinity for an externally managed StaticDeployment.
+
+    Only the secret reference is declarative configuration. Its value is
+    resolved by the data plane at request time; it is never placed in a
+    catalog, Redis RouterConfig, diagnostic or upstream credential header.
+
+    ``minerva-v1`` selects the exact legacy HMAC compatibility contract. It
+    does not make the generic policy model- or cluster-specific.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    compatibility: Literal["minerva-v1"]
+    header_name: str
+    secret_ref: "SecretRef"
+    cache_salt: bool = False
+
+    @field_validator("header_name")
+    @classmethod
+    def safe_header_name(cls, value: str) -> str:
+        if _AFFINITY_HEADER.fullmatch(value) is None:
+            raise ValueError("upstream affinity header must be a bounded X-* name")
+        if value.casefold() in {
+            "x-alcf-session-id",
+            "x-request-id",
+            "x-first-deployment",
+            "x-forwarded-for",
+            "x-forwarded-proto",
+        }:
+            raise ValueError("upstream affinity header collides with a trusted field")
+        return value
+
+    @field_validator("secret_ref")
+    @classmethod
+    def environment_secret_only(cls, value: "SecretRef") -> "SecretRef":
+        # The SecretRef allowlist prevents this from naming arbitrary gateway
+        # environment such as database credentials.
+        if not value.startswith("env_var://"):
+            raise ValueError("upstream affinity requires an environment secret ref")
+        return value
 
 
 class HealthCheckResult(str, Enum):

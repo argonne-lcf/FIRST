@@ -24,6 +24,11 @@ from first_common.schema.endpoints.generic import (
 from first_common.schema.endpoints.token_estimation import TokenEstimate
 from first_common.schema.structured_logs import InferenceLog, InferenceOutcome
 from first_common.schema.types import upstream_endpoint_path
+from first_common.upstream_affinity import (
+    UpstreamAffinityConfigurationError,
+    apply_to_payload,
+    validate_session_id,
+)
 
 from ..database.redis.admission import AdmissionController, StickyOutcome
 from ..database.redis.router_config import (
@@ -135,6 +140,7 @@ class InferenceService:
     def __init__(self, request: Request, user: AuthUser) -> None:
         self.user = user
         self.request_id = get_request_id() or str(uuid.uuid4())
+        self._logical_model = ""
         self.attempt = 1
         self.estimate = TokenEstimate()
         self.session_id = request.headers.get(SESSION_HEADER)
@@ -180,6 +186,7 @@ class InferenceService:
         """
 
         model = self._resolve_model(payload)
+        self._logical_model = model.name
 
         # Only collect backend candidates that have a client ready
         backend_candidates = get_shuffled_backends(
@@ -448,13 +455,53 @@ class InferenceService:
         if (summary := get_request_summary()) is not None:
             summary.last_inference = log
 
-    def _upstream_headers(self, is_task: bool = False) -> dict[str, str] | None:
+    def _upstream_headers(
+        self, is_task: bool = False, trusted: dict[str, str] | None = None
+    ) -> dict[str, str] | None:
         headers: dict[str, str] = {}
         if self.session_id:
             headers[SESSION_HEADER] = self.session_id
         if is_task:
             headers[TASK_USER_ID_HEADER] = self.user.id
+        if trusted:
+            # A policy-derived credential is authoritative over caller/config
+            # fields with the same case-insensitive header name.
+            protected = {key.casefold() for key in trusted}
+            headers = {
+                key: value
+                for key, value in headers.items()
+                if key.casefold() not in protected
+            }
+            headers.update(trusted)
         return headers or None
+
+    def _apply_affinity(
+        self,
+        payload: BasePayload,
+        backend: BackendConfig,
+        upstream_payload: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Apply an opted-in static policy after validation/preparation."""
+        if backend.upstream_affinity is None:
+            return dict(upstream_payload), {}
+        try:
+            session_id = validate_session_id(self.session_id)
+        except ValueError as exc:
+            raise InvalidSpecError(str(exc)) from exc
+        try:
+            return apply_to_payload(
+                upstream_payload,
+                payload.endpoint,
+                backend.upstream_affinity,
+                self.user.id,
+                self._logical_model,
+                session_id,
+            )
+        except UpstreamAffinityConfigurationError as exc:
+            # Deliberately no variable content, secret value or raw identity.
+            raise FirstError(
+                f"Upstream affinity is not configured safely: {exc}", status_code=500
+            ) from exc
 
     def _raise_for_upstream_status(
         self, status_code: int, body: str, model_name: str
@@ -489,6 +536,10 @@ class InferenceService:
         if parser:
             upstream_payload = parser.prepare_request(upstream_payload)
 
+        upstream_payload, affinity = self._apply_affinity(
+            payload, backend, upstream_payload
+        )
+
         is_task = isinstance(payload, GenericTaskPayload)
         body = _encode_json(upstream_payload)
 
@@ -498,7 +549,7 @@ class InferenceService:
                 response = await client.post(
                     upstream_endpoint_path(payload.endpoint),
                     body,
-                    headers=self._upstream_headers(is_task),
+                    headers=self._upstream_headers(is_task, affinity),
                 )
                 async with response:
                     status_code = response.status
@@ -567,6 +618,10 @@ class InferenceService:
         if parser:
             upstream_payload = parser.prepare_request(upstream_payload)
 
+        upstream_payload, affinity = self._apply_affinity(
+            payload, backend, upstream_payload
+        )
+
         body = _encode_json(upstream_payload)
         error_body = b""
 
@@ -576,7 +631,7 @@ class InferenceService:
                 response = await client.post(
                     upstream_endpoint_path(payload.endpoint),
                     body,
-                    headers=self._upstream_headers(),
+                    headers=self._upstream_headers(trusted=affinity),
                 )
                 if response.status != 200:
                     async with response:

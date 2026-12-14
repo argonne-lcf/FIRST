@@ -7,6 +7,7 @@ from first_common.schema.types import (
     OverloadPolicy,
     ReplicaState,
     RouterParams,
+    UpstreamAffinityPolicy,
     UsagePolicy,
 )
 
@@ -103,6 +104,11 @@ class RouterConfigObserver(Worker):
                         mtls=(
                             MTLSClientConfig.model_validate(dep.mtls)
                             if dep.mtls
+                            else None
+                        ),
+                        upstream_affinity=(
+                            UpstreamAffinityPolicy.model_validate(dep.upstream_affinity)
+                            if dep.upstream_affinity
                             else None
                         ),
                     )

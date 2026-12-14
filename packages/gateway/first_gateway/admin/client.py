@@ -27,6 +27,8 @@ from first_common.schema.resources.read import (
     SystemHealth,
 )
 
+from ..services.static_handover import GatewayActivity
+
 logger = logging.getLogger(__name__)
 load_dotenv()
 DEFAULT_BASE_URL = os.environ.get("admin_base_url", "http://localhost:9100")
@@ -149,6 +151,25 @@ class AdminClient(Client):
             StaticDeploymentDetail.model_validate(o)
             for o in self._catalog("deployments/static")
         ]
+
+    def fresh_health(self, name: str, expected_uid: int) -> bool:
+        response = self.get(
+            f"/catalog/v1/deployments/static/{name}/fresh-health",
+            params={"uid": expected_uid},
+        )
+        raise_for_status(response)
+        document = response.json()
+        return document["healthy"] is True
+
+    def gateway_activity(
+        self, name: str, expected_uid: int, metrics_url: str
+    ) -> GatewayActivity:
+        response = self.get(
+            f"/catalog/v1/deployments/static/{name}/gateway-activity",
+            params={"uid": expected_uid, "metrics_url": metrics_url},
+        )
+        raise_for_status(response)
+        return GatewayActivity.model_validate(response.json())
 
     def clusters(self) -> list[ClusterSummary]:
         return [ClusterSummary.model_validate(o) for o in self._catalog("clusters")]
