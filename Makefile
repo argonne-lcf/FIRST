@@ -55,7 +55,7 @@ db-down:
 	docker compose down postgres redis
 
 # Autogenerate a migration for model changes (needs `make db-up`). Never edit
-# an already-applied revision: prod runs them via `make prod-migrate`.
+# an already-applied revision: prod runs them via `make migrate`.
 migration: sync
 	uv run python scripts/new_migration.py "$(m)"
 
@@ -119,8 +119,14 @@ prod-init:
 	docker volume create prompt_records_prod
 	docker volume create vector_data_prod
 
-prod-up:
-	$(PROD_COMPOSE) docker compose up -d
+# Release a new gateway image with no downtime and no lost logs. There is no
+# `prod-up`: a plain `up` recreates every replica at once and deletes their logs.
+prod-rollout:
+	$(PROD_COMPOSE) ./scripts/prod-rollout.sh
+
+# Complete (or clean up after) an interrupted prod-rollout.
+prod-rollout-finish:
+	$(PROD_COMPOSE) ./scripts/prod-rollout.sh --finish
 
 prod-down:
 	$(PROD_COMPOSE) docker compose down

@@ -8,12 +8,12 @@ the differences for each environment. The base file never runs alone.
 |---|---|
 | `deploy/compose.yaml` | Base services common to dev and prod: apiserver, controller-manager, postgres, redis, prometheus. |
 | `deploy/compose.dev.yaml` | **Dev** overlay — nginx container, auto-migration, dev data volumes, dev env (`.env.compose`). |
-| `deploy/compose.prod.yaml` | **Prod** overlay — publishes apiserver on `127.0.0.1:7001`, external data volumes, prod env (`.env.prod`); no nginx, no auto-migration. |
+| `deploy/compose.prod.yaml` | **Prod** overlay — publishes the apiserver replicas on loopback ports, external data volumes, prod env (`.env.prod`); no nginx, no auto-migration. |
 | `deploy/compose.tunnel.yaml` | Opt-in **dev** overlay — SOCKS tunnel + `*PROXY` injection. |
 | `deploy/Dockerfile` | Image for both apiserver and controller-manager (same image, different `command`). |
 | `deploy/Dockerfile.tunnel` | Tiny image (openssh) for the SOCKS tunnel container. |
 | `deploy/nginx.conf` | **Dev** reverse-proxy config; publishes the apiserver on `:8000`. |
-| `deploy/nginx.prod.conf.example` | Template for the **host** nginx in prod (TLS, proxy to `127.0.0.1:7001`). |
+| `deploy/nginx.prod.conf.example` | Template for the **host** nginx in prod (TLS, proxy to the loopback ports). |
 | `deploy/first.service.example` | Template systemd unit to run the prod stack on boot. |
 | `deploy/prometheus.yml` | Prometheus scrape config (controller-manager + discovered backends). |
 | `deploy/prometheus-web.yml` | TLS 1.3 configuration for Prometheus's HTTPS API/UI. |
@@ -68,9 +68,9 @@ flowchart TB
   (`deploy.replicas`), each one uvicorn process on `:7000`. Fronted by nginx,
   which balances requests over the replicas (`least_conn`). Dev doesn't publish
   `:7000` (nginx resolves the service name to every replica inside the
-  network); prod publishes one loopback port per replica, `127.0.0.1:7001-7004`,
-  and the host nginx lists each as an upstream server. Changing the replica
-  count means changing that port range and the host nginx upstream too.
+  network); prod publishes one loopback port per replica, from
+  `127.0.0.1:7001` or `:7101` up ([rollouts](#rolling-out-the-gateway)
+  alternate), and the host nginx lists each as an upstream server.
 - **controller-manager** — runs the control loops; exposes metrics, pilot
   service-discovery and the **admin API** on `127.0.0.1:9100`: the control plane
   (`/control/v1`), the full catalog (`/catalog/v1`), the admin console
@@ -347,20 +347,74 @@ delete them).
 # 2. Create the external data volumes once:
 make prod-init
 
-# 3. Bring up the stack and apply migrations:
-make prod-up
-make prod-migrate
+# 3. Select the prod stack in .env: COMPOSE_PROJECT_NAME, COMPOSE_PROFILES and
+#    COMPOSE_FILE, the last two as in PROD_COMPOSE in the Makefile.
 
-# 4. Configure the HOST nginx (see below).
+# 4. Apply migrations and bring up the stack:
+docker compose up -d postgres redis
+docker compose build
+make migrate
+docker compose up -d
+
+# 5. Configure the HOST nginx (see below).
 ```
 
-`make prod-*` targets select the prod overlay explicitly, so `.env` can stay on
-the dev path. Day-to-day:
+Day-to-day:
 
 ```bash
-make prod-up        # start / apply changes
-make prod-migrate   # after deploying a new image
-make prod-down      # stop (never uses -v)
+make prod-rollout   # release the gateway: no downtime, no lost logs
+
+# Any other service, one at a time (brief downtime for that service):
+docker compose up -d --build --no-deps controller-manager
+```
+
+!!! warning "Don't run a bare `docker compose up -d` on a live prod stack"
+    If the gateway's image or configuration has changed, it recreates every
+    replica at once: requests are cut off, and log lines Vector has not read yet
+    are deleted with the old containers. `docker compose down` and
+    `make prod-down` delete them too.
+
+### Rolling out the gateway
+
+`make prod-rollout` (`scripts/prod-rollout.sh`) releases the checked-out code, or
+a change to the gateway's environment or Compose config:
+
+1. Builds the image. If the database is behind it, asks whether to migrate.
+2. Starts the new replicas on the idle port block, next to the old ones, and
+   waits for `/health` on each.
+3. Points the host nginx at them and reloads it.
+4. Waits up to 15 minutes (`DRAIN_TIMEOUT`, seconds) for requests on the old
+   replicas to finish, then stops them.
+5. Removes them once Vector has read their logs to the end.
+6. Checks that `docker compose up` would now change nothing.
+
+Container numbers climb with each rollout (`-1..4`, `-5..8`, ...). That is
+harmless: find replicas by service, not by name.
+
+- **To change the number of replicas**, edit `deploy.replicas` in
+  `deploy/compose.yaml` and roll out; nothing else needs changing. Old and new
+  replicas run together for a while, so check the VM has memory for both, and
+  Postgres has connections (up to 15 per replica, 100 in all by default).
+- **Migrations must work with both versions**, since the old replicas keep
+  serving meanwhile. Drop or rename a column one release after the code stops
+  using it.
+- **If it fails before the nginx switch**, it removes the new replicas. Nothing
+  changed for users.
+- **If it is interrupted, or Vector is behind**, run `make prod-rollout-finish`.
+  It keeps the replicas nginx is serving and retires the others.
+- **To roll back**, check out the previous commit and run `make prod-rollout`
+  again; choose *skip* if it asks about migrations.
+
+One-time setup on the host, before the first rollout. The ports from 7101
+up, one per replica, must be free:
+
+```bash
+for port in 7001 7002 7003 7004; do
+  echo "server 127.0.0.1:$port max_fails=3 fail_timeout=5s;"
+done | sudo tee /etc/nginx/first-gateway-servers.conf
+# In the app_server upstream, replace the four `server` lines with:
+#   include /etc/nginx/first-gateway-servers.conf;
+sudo nginx -t && sudo systemctl reload nginx
 ```
 
 Prod keeps Prometheus on `127.0.0.1:9090` for local snapshots and publishes the
@@ -443,7 +497,9 @@ gates pass. These changes do not require a database migration.
 
 In prod the host runs nginx and proxies to the loopback-published apiserver.
 `deploy/nginx.prod.conf.example` mirrors the dev config (SSE-friendly buffering)
-but terminates TLS, targets `127.0.0.1:7001`, takes the client address from
+but terminates TLS, targets the replicas listed in
+`/etc/nginx/first-gateway-servers.conf` (create it first: [one-time
+setup](#rolling-out-the-gateway)), takes the client address from
 `X-Forwarded-For` only for requests from the front-end proxies (`real_ip`), and
 rate-limits per client address rather than per token:
 
@@ -484,7 +540,9 @@ a rollback window; neither is deleted by this change.
 
 `deploy/first.service.example` ties the prod stack's lifecycle to boot. Compose's
 own `restart: unless-stopped` keeps containers alive while dockerd runs; the unit
-adds ordering after `docker.service` and a clean start/stop.
+adds ordering after `docker.service` and a clean start/stop. It stops containers
+without removing them, and starts them without recreating them, so a reboot
+neither loses logs nor releases a new image.
 
 ```bash
 sudo cp deploy/first.service.example /etc/systemd/system/first.service
@@ -494,7 +552,7 @@ sudo systemctl enable --now first.service
 ```
 
 Run `make prod-init` once before the first start. Migrations remain manual
-(`make prod-migrate`) so a schema change never runs unattended on boot.
+(`make migrate`) so a schema change never runs unattended on boot.
 
 ### Disk alerts
 

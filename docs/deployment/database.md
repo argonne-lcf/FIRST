@@ -59,16 +59,17 @@ persists across restarts; use `make db-reset` to wipe it and re-apply the
 full migration chain from empty.
 
 In prod migrations are **manual** — there is no `migration` service in
-`deploy/compose.prod.yaml`. Run `make prod-migrate` after deploying a new
-image; it runs `alembic upgrade head` in a one-off container.
+`deploy/compose.prod.yaml`. `make prod-rollout` offers to run
+them, from the new image, before it starts new replicas. `make migrate` does the
+same by hand: `alembic upgrade head` in a one-off container.
 
 Some revisions must run *before* the new image starts serving. Revision
 `a68035973f3a` backfills `max_nodes_per_job` into every stored
 `cluster.pilot_system` (as that row's `max_num_nodes`, so behavior is
 unchanged until the Cluster manifests are re-applied). The previous image
 ignores the added key, but the new image cannot read a pilot cluster without
-it: pull/build the new image, run `make prod-migrate`, then restart the
-services. The revision also refuses to run, and changes nothing, if a stored
+it: migrate from the new image before starting the services on it, as
+`make prod-rollout` does. The revision also refuses to run, and changes nothing, if a stored
 `ip_allowlist` would fail the new validation (a wildcard, or IPv4 wider than
 `/24`); fix that Cluster with the previous version first.
 

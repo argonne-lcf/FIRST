@@ -43,8 +43,8 @@ services:
     networks:
       - gateway
     # One uvicorn process per replica; nginx balances requests over them
-    # (deploy/nginx.conf, nginx.prod.conf.example). Prod publishes one host
-    # port per replica (compose.prod.yaml), so keep those in step.
+    # (deploy/nginx.conf, nginx.prod.conf.example). In prod, apply a new count
+    # with `make prod-rollout`, which also picks the host ports and updates nginx.
     deploy:
       replicas: 4
     restart: unless-stopped

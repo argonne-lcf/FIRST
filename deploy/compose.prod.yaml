@@ -2,8 +2,8 @@
 #   COMPOSE_FILE=deploy/compose.yaml:deploy/compose.prod.yaml
 #
 # Differences from dev:
-#   - No nginx (the host runs nginx and proxy_passes to 127.0.0.1:7001).
-#   - No auto migration (run `make prod-migrate` manually after deploy).
+#   - No nginx (the host runs nginx and proxy_passes to the loopback ports).
+#   - No auto migration (`make prod-rollout` asks; or run `make migrate`).
 #   - No tunnel (prod egress goes through the host conduit).
 #   - Data volumes are `external` so `docker compose down -v` cannot delete them.
 #     Create them once with `make prod-init`.
@@ -17,9 +17,12 @@ services:
       - path: ../.env.prod
         required: true
     # Publish only on loopback, one port per replica (deploy.replicas in
-    # compose.yaml); the host nginx lists each as a server (nginx.prod.conf.example).
+    # compose.yaml). scripts/prod-rollout.sh alternates between ports from 7001
+    # and from 7101: it sets GATEWAY_PORTS in .env and lists the same ports for
+    # the host nginx. Don't change it by hand. The default only matters before
+    # the first rollout.
     ports:
-      - "127.0.0.1:7001-7004:7000"
+      - "127.0.0.1:${GATEWAY_PORTS:-7001-7004}:7000"
     volumes:
       - prompt_records_prod:/app/prompt-records
 

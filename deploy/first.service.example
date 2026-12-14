@@ -3,7 +3,10 @@
 #   sudo systemctl enable --now first.service
 #
 # One-time before first start: `make prod-init` (creates the external volumes).
-# Migrations stay manual: after deploying a new image run `make prod-migrate`.
+# Migrations stay manual: `make prod-rollout` offers to run them.
+#
+# Never recreates or removes containers: that would lose log lines Vector has not
+# read yet. Release the gateway with `make prod-rollout`.
 #
 # This is a lightweight oneshot wrapper: Compose's own `restart: unless-stopped`
 # keeps individual containers alive while dockerd runs; this unit ties the whole
@@ -22,9 +25,8 @@ WorkingDirectory=/home/webportal/FIRSTv2
 User=webportal
 Group=webportal
 ExecStartPre=-/snap/bin/docker compose pull --quiet
-ExecStart=/snap/bin/docker compose up -d --remove-orphans
-ExecReload=/snap/bin/docker compose up -d --remove-orphans --wait
-ExecStop=/snap/bin/docker compose down
+ExecStart=/snap/bin/docker compose up -d --no-recreate
+ExecStop=/snap/bin/docker compose stop
 TimeoutStartSec=0
 
 [Install]

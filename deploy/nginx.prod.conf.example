@@ -1,4 +1,5 @@
-# One server per gateway replica (compose.prod.yaml publishes 7001-7004).
+# One server per gateway replica, listed in the included file, which
+# scripts/prod-rollout.sh rewrites to switch to new replicas.
 # least_conn picks, per request, the replica with the fewest in flight;
 # max_fails takes one that stops answering out of rotation for a while.
 # The zone shares those in-flight counts and failure marks across nginx's
@@ -6,10 +7,9 @@
 upstream app_server {
     zone app_server 64k;
     least_conn;
-    server 127.0.0.1:7001 max_fails=3 fail_timeout=5s;
-    server 127.0.0.1:7002 max_fails=3 fail_timeout=5s;
-    server 127.0.0.1:7003 max_fails=3 fail_timeout=5s;
-    server 127.0.0.1:7004 max_fails=3 fail_timeout=5s;
+    # Never name the gateway ports in this file. First-time setup:
+    # docs/deployment/docker.md, "Rolling out the gateway".
+    include /etc/nginx/first-gateway-servers.conf;
     # Reuse connections to the gateway; without this nginx opens one per
     # request and can exhaust local ports under load. Requires the
     # `Connection $connection_upgrade` header below (empty for plain requests).

@@ -153,14 +153,14 @@ check fails, and a failed check is also posted to Slack.
     While V1 runs, also add `deploy/compose.v1-logs.yaml` to `COMPOSE_FILE`.
     It reads `/home/webportal/raw-prod-logs` (override with `V1_LOG_DIR`).
 
-    `make prod-*` sets the profile and both overlays itself; the systemd unit
-    and plain `docker compose` read `.env`.
+    `make prod-rollout` sets the profile and both overlays itself; the systemd
+    unit and plain `docker compose` read `.env`.
 
 3. **Health check.** Prod has it on (`.env.prod`). On another host, give
    `controller-manager` `FIRST_LOG_SHIPPING__PROMPT_SHIPPERS=["v2"]`.
 
 4. **Start.** `make prod-init` once (creates `vector_data_prod`), then
-   `make prod-up`. The first start recreates `inference-gateway`, because its
+   `docker compose up -d`. The first start recreates `inference-gateway`, because its
    log driver changes to `json-file`.
 
 5. **Verify.**
@@ -210,8 +210,8 @@ JSON line:
 1. Delete `deploy/compose.v1-logs.yaml` and `deploy/log-shipping/vector/v1.yaml`.
 2. Remove the overlay from `COMPOSE_FILE` in `.env` and from `PROD_COMPOSE` in
    the `Makefile`.
-3. `make prod-up`, then `docker compose up -d --remove-orphans` to remove the
-   `prompt-shipper-v1` container.
+3. `docker compose up -d --no-deps vector controller-manager`, then
+   `docker rm -f` the `prompt-shipper-v1` container.
 
 Before step 1, check the V1 directory is empty of unshipped files:
 `docker compose logs prompt-shipper-v1 --tail 5`.
