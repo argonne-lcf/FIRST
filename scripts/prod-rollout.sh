@@ -197,7 +197,8 @@ finish() {
 	serving=$(containers_on "$range")
 	serving=${serving%%$'\n'*}
 	docker tag "$(docker inspect -f '{{.Image}}' "$serving")" \
-		"$(docker inspect -f '{{.Config.Image}}' "$serving")"
+		"$(docker inspect -f '{{.Config.Image}}' "$serving")" ||
+		log "WARNING: Docker no longer has the image these replicas run"
 	retire_all_but "$range"
 
 	# Compose must now see the stack as up to date: every container "Running", none
@@ -212,11 +213,21 @@ If you changed its configuration or replica count, run 'make prod-rollout'."
 	log "Done: serving on ports $range"
 }
 
+# Point the image tag back at what the current replicas run, if we still have it.
+restore_image() {
+	if [[ -n $have_previous ]]; then
+		docker tag "$image:previous" "$image:latest"
+	else
+		log "WARNING: $image:latest may now be the new image. Until a rollout succeeds,"
+		log "  'docker compose up' would recreate the gateway from it."
+	fi
+}
+
 # Any exit before the switch: nothing has changed for users, so put it all back.
 undo() {
 	trap - EXIT
 	log "Rollout aborted; the current replicas keep serving. Cleaning up."
-	docker tag "$image:previous" "$image:latest"
+	restore_image
 	retire_all_but "$old"
 	exit 1
 }
@@ -268,7 +279,14 @@ current=$(containers_on "$old")
 first=${current%%$'\n'*}
 image=$(docker inspect -f '{{.Config.Image}}' "$first")
 image=${image%:latest}
-docker tag "$(docker inspect -f '{{.Image}}' "$first")" "$image:previous"
+# Docker can lose the image of a running container, e.g. to a rebuild and a prune.
+# The container is fine, but then there is no old image to go back to.
+have_previous=
+if docker tag "$(docker inspect -f '{{.Image}}' "$first")" "$image:previous" 2>/dev/null; then
+	have_previous=1
+else
+	log "WARNING: Docker no longer has the image the current replicas run; going on without a :previous tag"
+fi
 trap undo EXIT
 
 log "Building $image"
@@ -288,7 +306,7 @@ log "Switching nginx to ports $new"
 trap - EXIT # from here on, --finish completes an interrupted rollout
 point_nginx_at "$new" || {
 	sudo -n "$NGINX_SWITCH" switch "$old" || true
-	docker tag "$image:previous" "$image:latest"
+	restore_image
 	die "nginx did not take the new config, so it was put back. Both sets of replicas
 are running. Check nginx, then run 'make prod-rollout-finish' to remove the new ones."
 }
