@@ -323,6 +323,8 @@ Set `ALCF_SESSION_ID` to send an `X-ALCF-Session-ID` header, which lets
 backends reuse the prompt cache across a session's requests. Claude Code
 cannot read it from settings, so export
 `ANTHROPIC_CUSTOM_HEADERS="X-ALCF-Session-ID: $ALCF_SESSION_ID"` instead.
+Without a non-empty `X-ALCF-Session-ID`, the gateway uses the first non-empty
+of `X-Claude-Code-Session-Id`, `session-id` and `thread-id`.
 
 ### Installing the latest client version
 

@@ -3,7 +3,9 @@ import ipaddress
 import logging
 import os
 import socket
+import time
 import urllib.request
+import weakref
 from collections.abc import Coroutine
 from ssl import SSLContext
 from typing import Any
@@ -124,8 +126,10 @@ KEEPALIVE_EXPIRY = 30.0
 CONNECT_RETRIES = 2
 CONNECT_RETRY_DELAY_SEC = 0.5
 
-# How long a retired client stays open for requests that already hold it
-CLOSE_GRACE_SEC = 60
+# A retired client stays open until its in-flight requests finish, up to this
+# limit, after which the remaining ones are cut off.
+DRAIN_TIMEOUT_SEC = 20 * 60
+DRAIN_POLL_SEC = 5.0
 
 # What a backend call can raise: connection, protocol and timeout failures,
 # including those of the egress proxy.  HTTP error statuses are not raised.
@@ -202,6 +206,14 @@ class BackendClient:
             headers={"Accept-Encoding": "identity", **(headers or {})},
             timeout=timeout,
         )
+        self._posting = 0  # waiting for response headers
+        # Weak, so finished responses drop out by themselves.
+        self._responses: weakref.WeakSet[aiohttp.ClientResponse] = weakref.WeakSet()
+
+    @property
+    def in_flight(self) -> int:
+        """Requests whose response has not been fully received or closed."""
+        return self._posting + sum(not r.closed for r in self._responses)
 
     @property
     def is_closed(self) -> bool:
@@ -216,14 +228,22 @@ class BackendClient:
         """
         url = self.base_url + path
         request_headers = {"Content-Type": "application/json", **(headers or {})}
-        for attempt in range(CONNECT_RETRIES + 1):
-            try:
-                return await self._session.post(url, data=body, headers=request_headers)
-            except _CONNECT_ERRORS:
-                if attempt == CONNECT_RETRIES:
-                    raise
-                await asyncio.sleep(CONNECT_RETRY_DELAY_SEC * attempt)
-        raise AssertionError("unreachable")
+        self._posting += 1
+        try:
+            for attempt in range(CONNECT_RETRIES + 1):
+                try:
+                    response = await self._session.post(
+                        url, data=body, headers=request_headers
+                    )
+                    self._responses.add(response)
+                    return response
+                except _CONNECT_ERRORS:
+                    if attempt == CONNECT_RETRIES:
+                        raise
+                    await asyncio.sleep(CONNECT_RETRY_DELAY_SEC * attempt)
+            raise AssertionError("unreachable")
+        finally:
+            self._posting -= 1
 
     async def aclose(self) -> None:
         await self._session.close()
@@ -233,8 +253,10 @@ class BackendClientManager:
     """Maintains one BackendClient per healthy deployment backend.
 
     Clients are created on the first RouterConfig swap that introduces a
-    backend, and closed when the backend disappears from the config. Reusing
-    clients across requests amortizes mTLS handshake and connection-pool costs.
+    backend. When a backend changes or disappears from the config, its client is
+    retired: it gets no new requests, and closes once its in-flight requests
+    finish (see DRAIN_TIMEOUT_SEC). Reusing clients across requests amortizes
+    mTLS handshake and connection-pool costs.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -270,18 +292,25 @@ class BackendClientManager:
                 failed.append(backend_id)
                 continue
             if recreate:
-                logger.info(f"Swap client for {backend_id}: config updated")
-                _run_background(self._drain_client(self._clients[backend_id]))
+                old = self._clients[backend_id]
+                logger.info(
+                    f"Swapped client for backend {backend_id}: "
+                    f"{old.base_url} -> {client.base_url}; "
+                    f"draining {old.in_flight} in-flight request(s) from the old client"
+                )
+                _run_background(self._drain_client(backend_id, old))
             self._clients[backend_id] = client
             self._configs[backend_id] = (backend, deployment)
 
         # Backends that should be removed
         for backend_id in set(self._clients) - incoming.keys():
-            logger.info(f"Removing backend {backend_id}")
-            client = self._clients.pop(backend_id, None)
+            client = self._clients.pop(backend_id)
             self._configs.pop(backend_id, None)
-            if client:
-                _run_background(self._drain_client(client))
+            logger.info(
+                f"Removed backend {backend_id}; draining {client.in_flight} "
+                f"in-flight request(s) from {client.base_url}"
+            )
+            _run_background(self._drain_client(backend_id, client))
 
         if failed:
             raise RuntimeError(f"Failed to create clients for backends: {failed}")
@@ -304,9 +333,30 @@ class BackendClientManager:
                 return True
         return False
 
-    async def _drain_client(self, client: BackendClient) -> None:
-        await asyncio.sleep(CLOSE_GRACE_SEC)
-        await client.aclose()
+    async def _drain_client(self, backend_id: str, client: BackendClient) -> None:
+        """Close a retired client once its in-flight requests finish.
+
+        No request can be missed: the inference route starts its `post` without
+        awaiting anything after it looks up the client.
+        """
+        start = time.monotonic()
+        try:
+            while client.in_flight and time.monotonic() - start < DRAIN_TIMEOUT_SEC:
+                await asyncio.sleep(DRAIN_POLL_SEC)
+            elapsed = time.monotonic() - start
+            if remaining := client.in_flight:
+                logger.warning(
+                    f"Drain timed out for backend {backend_id}: closing "
+                    f"{client.base_url} with {remaining} request(s) still in "
+                    f"flight after {elapsed:.0f}s"
+                )
+            else:
+                logger.info(
+                    f"Drain complete for backend {backend_id}: {client.base_url} "
+                    f"has no requests in flight after {elapsed:.0f}s"
+                )
+        finally:  # also when cancelled at shutdown
+            await client.aclose()
 
     async def close_all(self) -> None:
         for client in self._clients.values():

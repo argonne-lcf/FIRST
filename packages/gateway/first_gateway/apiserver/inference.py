@@ -7,6 +7,7 @@ from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, NoReturn,
 import anyio
 from fastapi import Depends, Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.datastructures import Headers
 
 from first_common.errors import (
     BadGateway,
@@ -16,11 +17,13 @@ from first_common.errors import (
     NotFound,
     ServiceUnavailable,
 )
-from first_common.schema.endpoints.base import SESSION_HEADER, BasePayload
-from first_common.schema.endpoints.generic import (
-    TASK_USER_ID_HEADER,
-    GenericTaskPayload,
+from first_common.schema.endpoints.base import (
+    SESSION_HEADER,
+    SESSION_HEADERS,
+    UPSTREAM_USER_ID_HEADER,
+    BasePayload,
 )
+from first_common.schema.endpoints.generic import GenericTaskPayload
 from first_common.schema.endpoints.token_estimation import TokenEstimate
 from first_common.schema.structured_logs import InferenceLog, InferenceOutcome
 from first_common.schema.types import upstream_endpoint_path
@@ -127,6 +130,14 @@ def _transport_failure(exc: BaseException, *, retryable: bool) -> _UpstreamFailu
     )
 
 
+def _session_id(headers: Headers) -> str | None:
+    """The client's session ID: the first non-empty of SESSION_HEADERS."""
+    for name in SESSION_HEADERS:
+        if value := headers.get(name, "").strip():
+            return value
+    return None
+
+
 class InferenceService:
     """
     Selects a backend, submits the request, and relays the response.
@@ -137,7 +148,7 @@ class InferenceService:
         self.request_id = get_request_id() or str(uuid.uuid4())
         self.attempt = 1
         self.estimate = TokenEstimate()
-        self.session_id = request.headers.get(SESSION_HEADER)
+        self.session_id = _session_id(request.headers)
         self.sticky: StickyOutcome | None = None
 
         state = request.app.state
@@ -448,13 +459,11 @@ class InferenceService:
         if (summary := get_request_summary()) is not None:
             summary.last_inference = log
 
-    def _upstream_headers(self, is_task: bool = False) -> dict[str, str] | None:
-        headers: dict[str, str] = {}
+    def _upstream_headers(self) -> dict[str, str]:
+        headers = {UPSTREAM_USER_ID_HEADER: self.user.id}
         if self.session_id:
             headers[SESSION_HEADER] = self.session_id
-        if is_task:
-            headers[TASK_USER_ID_HEADER] = self.user.id
-        return headers or None
+        return headers
 
     def _raise_for_upstream_status(
         self, status_code: int, body: str, model_name: str
@@ -498,7 +507,7 @@ class InferenceService:
                 response = await client.post(
                     upstream_endpoint_path(payload.endpoint),
                     body,
-                    headers=self._upstream_headers(is_task),
+                    headers=self._upstream_headers(),
                 )
                 async with response:
                     status_code = response.status

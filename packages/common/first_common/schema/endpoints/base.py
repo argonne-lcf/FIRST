@@ -13,6 +13,21 @@ from .token_estimation import TokenEstimate
 # routing can keep a session on one prompt cache.
 SESSION_HEADER = "X-ALCF-Session-ID"
 
+# Where the gateway looks for the session ID; the first non-empty one wins. Only
+# SESSION_HEADER is documented: the rest are what common agents already send. It
+# is always forwarded upstream as SESSION_HEADER.
+SESSION_HEADERS = (
+    SESSION_HEADER,
+    "X-Claude-Code-Session-Id",
+    "session-id",
+    "thread-id",
+)
+
+# Authenticated caller, set by the gateway on every upstream request. Pilot
+# replicas are only reachable through the gateway, so they may trust it, e.g. to
+# confine filesystem paths to the caller's staging area.
+UPSTREAM_USER_ID_HEADER = "X-First-User-Id"
+
 
 class BaseModelAllowExtra(BaseModel):
     model_config = ConfigDict(extra="allow")

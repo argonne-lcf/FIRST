@@ -142,7 +142,7 @@ async def admit_request(
     Pass `charge_request=False` when retrying a request that was already
     admitted, so it only counts once against the user's RPM.
 
-    `session_id` (the X-ALCF-Session-ID header) keys the sticky session on
+    `session_id` (from the first of SESSION_HEADERS sent) keys the sticky session on
     models that enable them.
     """
 
