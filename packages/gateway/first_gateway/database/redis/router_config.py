@@ -95,6 +95,9 @@ class RouterConfig(BaseModel):
     """
 
     version: int = 0
+    # Declarative catalog UID correlated with this independently sequenced
+    # Redis swap. Optional for backward compatibility with old snapshots.
+    catalog_version: int = 0
     models: list[ModelConfig] = []
 
     @cached_property

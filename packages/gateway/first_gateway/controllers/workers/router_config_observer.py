@@ -1,5 +1,7 @@
 import logging
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from first_common.schema.resources.spec import RetiredDeployment
 from first_common.schema.types import (
     HealthCheckResult,
@@ -40,19 +42,39 @@ class RouterConfigObserver(Worker):
 
         while True:
             hb.beat()
-            new_models = await self.rebuild()
-            if current_config.models != new_models:
+            new_models, catalog_version = await self.rebuild_snapshot()
+            if (
+                current_config.models != new_models
+                or current_config.catalog_version != catalog_version
+            ):
                 logger.info("Detected RouterConfig change; publishing new version")
                 current_config.models = new_models
+                current_config.catalog_version = catalog_version
                 await current_config.publish(self.client_state.redis)
 
             await self.wait_for_wake()
 
     async def rebuild(self) -> list[ModelConfig]:
-        async with self.client_state.db_sessionmaker() as sess:
-            models = await db.Model.list(sess, load_pilot_replicas=True)
-            notices = await db.Cluster.maintenance_notices(sess)
+        models, _ = await self.rebuild_snapshot()
+        return models
 
+    async def rebuild_snapshot(self) -> tuple[list[ModelConfig], int]:
+        """Build models and their catalog identity from one DB transaction.
+
+        Redis has its own publication sequence. Keeping the catalog UID beside
+        it lets operators distinguish an empty-model-changing URL update from
+        an unrelated config reload. Reading them in one repeatable-read
+        transaction avoids attributing a mixed rebuild to the wrong apply.
+        """
+        async with self.client_state.db_sessionmaker() as sess:
+            async with sess.begin():
+                catalog_version = await db.ConfigVersion.get_latest_version(sess)
+                models = await self._rebuild_session(sess)
+        return models, catalog_version
+
+    async def _rebuild_session(self, sess: AsyncSession) -> list[ModelConfig]:
+        models = await db.Model.list(sess, load_pilot_replicas=True)
+        notices = await db.Cluster.maintenance_notices(sess)
         return [
             ModelConfig(
                 name=model.name,

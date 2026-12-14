@@ -1,7 +1,10 @@
 import asyncio
+import hashlib
+import http.client
 import json
 import logging
 import socket
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -36,6 +39,7 @@ pytestmark = pytest.mark.usefixtures("stop_backends")
 def _config(model_url: str) -> RouterConfig:
     return RouterConfig(
         version=1,
+        catalog_version=111,
         models=[
             ModelConfig(
                 name="m",
@@ -110,8 +114,23 @@ async def test_retired_client_drains_before_closing(
         stream = await old.post("/stream", b"{}")
         await _settled(old, 2)
 
-        swapped = RouterConfig(version=2) if removed else _config("http://new/v1")
+        swapped = (
+            RouterConfig(version=2, catalog_version=112)
+            if removed
+            else _config("http://new/v1").model_copy(
+                update={"version": 2, "catalog_version": 112}
+            )
+        )
         await manager.on_config_swap(swapped)
+        digest = hashlib.sha256(url.encode()).hexdigest()
+        [receipt] = manager.drain_snapshot()["drains"]
+        assert receipt["backend_id"] == "b1"
+        assert receipt["source_url_sha256"] == digest
+        assert receipt["activation_version"] == 2
+        assert receipt["catalog_version"] == 112
+        assert receipt["state"] == "draining"
+        assert receipt["in_flight"] == 2
+        assert url not in json.dumps(manager.drain_snapshot())
         new = manager.get("b1")
         if removed:
             assert new is None
@@ -128,6 +147,9 @@ async def test_retired_client_drains_before_closing(
             assert await response.text() == "done"
         await asyncio.gather(*bcm._background_tasks)
         assert old.is_closed
+        [settled] = manager.drain_snapshot()["drains"]
+        assert settled["state"] == "complete"
+        assert settled["in_flight"] == 0
         assert new is None or not new.is_closed
         assert f"Drain complete for backend b1: {url} " in caplog.text
     finally:
@@ -161,12 +183,79 @@ async def test_drain_gives_up_at_the_time_limit(
         await manager.on_config_swap(_config("http://new/v1"))
         await asyncio.gather(*bcm._background_tasks)
         assert old.is_closed
+        [receipt] = manager.drain_snapshot()["drains"]
+        assert receipt["state"] == "timed_out"
+        assert receipt["in_flight"] == 1
         assert f"closing {url} with 1 request(s) still in flight" in caplog.text
         with pytest.raises(bcm.BACKEND_ERRORS):
             await stuck
     finally:
         finish.set()
         await manager.close_all()
+
+
+async def test_private_metrics_exposes_each_workers_bounded_receipts() -> None:
+    manager = bcm.BackendClientManager(Settings())
+    other = bcm.BackendClientManager(Settings())
+    assert manager.worker_id != other.worker_id
+    server = None
+    try:
+
+        class FakeClient:
+            def __init__(self, url: str) -> None:
+                self.base_url = url
+                self.in_flight = 0
+
+        def untyped_client(url: str) -> bcm.BackendClient:
+            return cast(bcm.BackendClient, FakeClient(url))
+
+        for index in range(5):
+            manager._track_drain(
+                f"active-{index}",
+                untyped_client(f"https://active{index}.example/v1"),
+                100,
+            )
+        for index in range(70):
+            receipt = manager._track_drain(
+                f"b{index}", untyped_client(f"https://old{index}.example/v1"), index + 1
+            )
+            receipt.state = "complete"
+        active = manager._track_drain(
+            "active", untyped_client("https://active.example/v1"), 100
+        )
+        active.in_flight = 3
+        snapshot = manager.drain_snapshot()
+        drains = snapshot["drains"]
+        assert len(drains) == 70  # 64 completed, plus 6 unevictable active drains
+        assert (
+            next(d for d in drains if d["backend_id"] == "active")["state"]
+            == "draining"
+        )
+
+        from first_gateway.apiserver.metrics import start_operational_metrics_server
+
+        server, _thread = start_operational_metrics_server(0, manager)
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port, timeout=2
+        )
+        connection.request("GET", "/backend-client-drains")
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        assert response.status == 200
+        assert response.getheader("Cache-Control") == "no-store"
+        payload = json.loads(body)
+        assert payload["worker_id"] == manager.worker_id
+        assert b"old6.example" not in body
+        assert b"active.example" not in body
+        assert b"X-ALCF" not in body
+        assert len(payload["drains"]) == 70
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        await manager.close_all()
+        await other.close_all()
 
 
 async def test_in_flight_ends_however_the_request_does() -> None:

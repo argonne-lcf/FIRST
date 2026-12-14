@@ -1,14 +1,19 @@
 import asyncio
+import hashlib
 import ipaddress
 import logging
 import os
 import socket
+import threading
 import time
 import urllib.request
+import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import Coroutine
+from dataclasses import dataclass
 from ssl import SSLContext
-from typing import Any
+from typing import Any, TypedDict
 
 import aiohttp
 import aiohttp_socks
@@ -120,6 +125,31 @@ BACKEND_TIMEOUT = aiohttp.ClientTimeout(
 )
 
 KEEPALIVE_EXPIRY = 30.0
+
+# Retain a bounded receipt history for operations. Active drains are never
+# evicted; an evicted historical activation simply fails a later exact lookup.
+DRAIN_RECEIPT_HISTORY = 64
+
+
+class DrainReceiptSnapshot(TypedDict):
+    id: str
+    backend_id: str
+    source_url_sha256: str
+    activation_version: int
+    catalog_version: int
+    state: str
+    in_flight: int
+    started_at: float
+    elapsed_seconds: float
+    timeout_seconds: int
+
+
+class DrainSnapshot(TypedDict):
+    schema_version: int
+    worker_id: str
+    drain_receipt_history: int
+    drains: list[DrainReceiptSnapshot]
+
 
 # Extra attempts when no connection to the backend could be established (the
 # request was never sent, so repeating it is safe), and the pause before each.
@@ -263,6 +293,9 @@ class BackendClientManager:
         self._clients: dict[str, BackendClient] = {}
         self._configs: dict[str, tuple[BackendConfig, DeploymentConfig]] = {}
         self._settings = settings
+        self.worker_id = str(uuid.uuid4())
+        self._drains: OrderedDict[str, _DrainReceipt] = OrderedDict()
+        self._drain_lock = threading.Lock()
 
     def get(self, backend_id: str) -> BackendClient | None:
         return self._clients.get(backend_id)
@@ -293,12 +326,15 @@ class BackendClientManager:
                 continue
             if recreate:
                 old = self._clients[backend_id]
+                receipt = self._track_drain(
+                    backend_id, old, cfg.version, cfg.catalog_version
+                )
                 logger.info(
                     f"Swapped client for backend {backend_id}: "
                     f"{old.base_url} -> {client.base_url}; "
                     f"draining {old.in_flight} in-flight request(s) from the old client"
                 )
-                _run_background(self._drain_client(backend_id, old))
+                _run_background(self._drain_client(receipt, old))
             self._clients[backend_id] = client
             self._configs[backend_id] = (backend, deployment)
 
@@ -306,11 +342,14 @@ class BackendClientManager:
         for backend_id in set(self._clients) - incoming.keys():
             client = self._clients.pop(backend_id)
             self._configs.pop(backend_id, None)
+            receipt = self._track_drain(
+                backend_id, client, cfg.version, cfg.catalog_version
+            )
             logger.info(
                 f"Removed backend {backend_id}; draining {client.in_flight} "
                 f"in-flight request(s) from {client.base_url}"
             )
-            _run_background(self._drain_client(backend_id, client))
+            _run_background(self._drain_client(receipt, client))
 
         if failed:
             raise RuntimeError(f"Failed to create clients for backends: {failed}")
@@ -333,7 +372,71 @@ class BackendClientManager:
                 return True
         return False
 
-    async def _drain_client(self, backend_id: str, client: BackendClient) -> None:
+    def _track_drain(
+        self,
+        backend_id: str,
+        client: BackendClient,
+        activation_version: int,
+        catalog_version: int = 0,
+    ) -> "_DrainReceipt":
+        source_digest = hashlib.sha256(client.base_url.encode("utf-8")).hexdigest()
+        key = f"{backend_id}:{activation_version}:{source_digest}"
+        receipt = _DrainReceipt(
+            key=key,
+            backend_id=backend_id,
+            source_url_sha256=source_digest,
+            activation_version=activation_version,
+            catalog_version=catalog_version,
+            started_at=time.time(),
+            in_flight=client.in_flight,
+        )
+        with self._drain_lock:
+            if key in self._drains:
+                raise RuntimeError(f"Duplicate backend drain activation: {key}")
+            self._drains[key] = receipt
+            self._prune_drains_locked()
+        return receipt
+
+    def _prune_drains_locked(self) -> None:
+        completed = [k for k, v in self._drains.items() if v.state != "draining"]
+        for old_key in completed[: max(0, len(completed) - DRAIN_RECEIPT_HISTORY)]:
+            del self._drains[old_key]
+
+    def drain_snapshot(self) -> DrainSnapshot:
+        """A privacy-safe, consistent receipt snapshot for the private metrics port.
+
+        ``in_flight`` is sampled only on the API worker's event loop. The WSGI
+        metrics thread never iterates aiohttp's weak response set. A completed
+        receipt is published atomically with zero in-flight requests; timeout or
+        shutdown can never be mistaken for successful settlement.
+        """
+        now = time.time()
+        with self._drain_lock:
+            drains: list[DrainReceiptSnapshot] = [
+                {
+                    "id": receipt.key,
+                    "backend_id": receipt.backend_id,
+                    "source_url_sha256": receipt.source_url_sha256,
+                    "activation_version": receipt.activation_version,
+                    "catalog_version": receipt.catalog_version,
+                    "state": receipt.state,
+                    "in_flight": receipt.in_flight,
+                    "started_at": receipt.started_at,
+                    "elapsed_seconds": max(0.0, now - receipt.started_at),
+                    "timeout_seconds": DRAIN_TIMEOUT_SEC,
+                }
+                for receipt in self._drains.values()
+            ]
+        return {
+            "schema_version": 1,
+            "worker_id": self.worker_id,
+            "drain_receipt_history": DRAIN_RECEIPT_HISTORY,
+            "drains": drains,
+        }
+
+    async def _drain_client(
+        self, receipt: "_DrainReceipt", client: BackendClient
+    ) -> None:
         """Close a retired client once its in-flight requests finish.
 
         No request can be missed: the inference route starts its `post` without
@@ -341,21 +444,33 @@ class BackendClientManager:
         """
         start = time.monotonic()
         try:
-            while client.in_flight and time.monotonic() - start < DRAIN_TIMEOUT_SEC:
+            while True:
+                remaining = client.in_flight
+                with self._drain_lock:
+                    receipt.in_flight = remaining
+                if not remaining or time.monotonic() - start >= DRAIN_TIMEOUT_SEC:
+                    break
                 await asyncio.sleep(DRAIN_POLL_SEC)
             elapsed = time.monotonic() - start
-            if remaining := client.in_flight:
+            with self._drain_lock:
+                receipt.in_flight = remaining
+                receipt.state = "timed_out" if remaining else "complete"
+                self._prune_drains_locked()
+            if remaining:
                 logger.warning(
-                    f"Drain timed out for backend {backend_id}: closing "
+                    f"Drain timed out for backend {receipt.backend_id}: closing "
                     f"{client.base_url} with {remaining} request(s) still in "
                     f"flight after {elapsed:.0f}s"
                 )
             else:
                 logger.info(
-                    f"Drain complete for backend {backend_id}: {client.base_url} "
+                    f"Drain complete for backend {receipt.backend_id}: {client.base_url} "
                     f"has no requests in flight after {elapsed:.0f}s"
                 )
         finally:  # also when cancelled at shutdown
+            with self._drain_lock:
+                if receipt.state == "draining":
+                    receipt.state = "closed"
             await client.aclose()
 
     async def close_all(self) -> None:
@@ -389,3 +504,15 @@ class BackendClientManager:
     @property
     def clients(self) -> dict[str, BackendClient]:
         return self._clients
+
+
+@dataclass
+class _DrainReceipt:
+    key: str
+    backend_id: str
+    source_url_sha256: str
+    activation_version: int
+    catalog_version: int
+    started_at: float
+    in_flight: int
+    state: str = "draining"

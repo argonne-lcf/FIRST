@@ -69,7 +69,10 @@ def _sample_models() -> list[ModelConfig]:
     ]
 
 
-_PATCH_TARGET = "first_gateway.controllers.workers.router_config_observer.RouterConfigObserver.rebuild"
+_PATCH_TARGET = (
+    "first_gateway.controllers.workers.router_config_observer."
+    "RouterConfigObserver.rebuild_snapshot"
+)
 
 
 async def test_subscriber_receives_published_config(redis: Redis) -> None:
@@ -91,7 +94,9 @@ async def test_subscriber_receives_published_config(redis: Redis) -> None:
     await asyncio.sleep(0.05)
 
     with (
-        patch(_PATCH_TARGET, new_callable=AsyncMock, return_value=expected_models),
+        patch(
+            _PATCH_TARGET, new_callable=AsyncMock, return_value=(expected_models, 111)
+        ),
         patch.object(RouterConfigObserver, "poll_interval", 0.05),
     ):
         observer_task = asyncio.create_task(observer.run())
@@ -106,6 +111,7 @@ async def test_subscriber_receives_published_config(redis: Redis) -> None:
     assert len(received) == 1
     assert received[0].models == expected_models
     assert received[0].version == 1
+    assert received[0].catalog_version == 111
 
 
 async def test_no_publish_when_config_unchanged(redis: Redis) -> None:
@@ -116,7 +122,7 @@ async def test_no_publish_when_config_unchanged(redis: Redis) -> None:
     models = _sample_models()
 
     # Seed initial config so the observer sees no diff on its first poll
-    initial = RouterConfig(models=models)
+    initial = RouterConfig(models=models, catalog_version=111)
     await initial.publish(redis)
 
     published_versions: list[int] = []
@@ -128,7 +134,7 @@ async def test_no_publish_when_config_unchanged(redis: Redis) -> None:
         return v
 
     with (
-        patch(_PATCH_TARGET, new_callable=AsyncMock, return_value=models),
+        patch(_PATCH_TARGET, new_callable=AsyncMock, return_value=(models, 111)),
         patch.object(RouterConfig, "publish", _tracking_publish),
         patch.object(RouterConfigObserver, "poll_interval", 0.05),
     ):
@@ -141,3 +147,38 @@ async def test_no_publish_when_config_unchanged(redis: Redis) -> None:
             pass
 
     assert published_versions == []
+
+
+async def test_catalog_only_change_publishes_correlated_config(redis: Redis) -> None:
+    """A URL-only apply must republish even when its selected backends compare equal."""
+    cs = _make_client_state(redis)
+    observer = RouterConfigObserver("router-cfg", cs, MagicMock())
+    models = _sample_models()
+    initial = RouterConfig(models=models, catalog_version=111)
+    await initial.publish(redis)
+    published = asyncio.Event()
+
+    original_publish = RouterConfig.publish
+
+    async def _tracking_publish(self: RouterConfig, client: Redis) -> int:
+        version = await original_publish(self, client)
+        if self.catalog_version == 112:
+            published.set()
+        return version
+
+    with (
+        patch(_PATCH_TARGET, new_callable=AsyncMock, return_value=(models, 112)),
+        patch.object(RouterConfig, "publish", _tracking_publish),
+        patch.object(RouterConfigObserver, "poll_interval", 0.05),
+    ):
+        task = asyncio.create_task(observer.run())
+        await asyncio.wait_for(published.wait(), timeout=2.0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    latest = await RouterConfig.load(redis)
+    assert latest.models == models
+    assert latest.catalog_version == 112
