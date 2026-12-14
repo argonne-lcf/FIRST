@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Roll out a new inference-gateway image with no downtime. Run on the prod
-# host, from a terminal: it uses sudo for nginx, and may ask about migrations.
+# Roll out a new inference-gateway image with no downtime. Run on the prod host
+# as the service user, from a terminal: it may ask about migrations. Only the
+# nginx steps need root, through sudo on one helper (first-nginx-switch).
 #
 #   make prod-rollout          build, start new replicas, switch nginx, retire old
 #   make prod-rollout-finish   pick up after an interrupted rollout
@@ -24,6 +25,7 @@ SERVICE=inference-gateway
 BLOCK_A=7001 # first port of each block
 BLOCK_B=7101
 SERVERS_FILE=/etc/nginx/first-gateway-servers.conf
+NGINX_SWITCH=/usr/local/sbin/first-nginx-switch # root-owned copy of scripts/first-nginx-switch
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-120}  # new replicas must be healthy by then
 DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-900}    # then requests still running are cut off
 LOGS_TIMEOUT=${LOGS_TIMEOUT:-600}      # then old containers are kept, stopped
@@ -97,34 +99,6 @@ save_range() { # GATEWAY_PORTS in .env, for every later `docker compose` command
 
 # --- nginx --------------------------------------------------------------------
 
-write_servers() {
-	local port
-	{
-		echo "# Written by scripts/prod-rollout.sh: the gateway replicas in service."
-		for port in $(ports_in "$1"); do
-			echo "server 127.0.0.1:$port max_fails=3 fail_timeout=5s;"
-		done
-	} | sudo tee "$SERVERS_FILE.tmp" >/dev/null
-	sudo chmod 644 "$SERVERS_FILE.tmp"
-	sudo mv "$SERVERS_FILE.tmp" "$SERVERS_FILE" # a crash can't leave half a file
-}
-
-# check_nginx OLD NEW: if nginx ignored SERVERS_FILE, or also had the ports
-# written elsewhere, the switch would do nothing and we would then stop the
-# replicas still in use.
-check_nginx() {
-	local config range named
-	config=$(sudo nginx -T 2>/dev/null) || die "nginx -t fails; fix that first"
-	grep -qF "# configuration file $SERVERS_FILE:" <<<"$config" ||
-		die "nginx does not include $SERVERS_FILE (see docs/deployment/docker.md)"
-	for range in "$@"; do
-		named+=$(grep -v '^ *#' <<<"$config" | grep -oE ':[0-9]+\b' | tr -d : |
-			awk -v a="$(first_port "$range")" -v b="$(last_port "$range")" '$1 >= a && $1 <= b { print $1 " " }')
-	done
-	(($(wc -w <<<"$named") == $(ports_in "$1" | wc -l))) ||
-		die "nginx names gateway ports outside $SERVERS_FILE; remove them"
-}
-
 # Host nginx workers that accept requests (not ones finishing their last).
 # By parent, as nginx in a container shows up in the host's process list too.
 nginx_workers() {
@@ -136,13 +110,12 @@ workers_replaced() {
 	now=$(nginx_workers) && [[ -z $(comm -12 <(echo "$1") <(echo "$now")) ]]
 }
 
-# A reload returns before it takes effect, and nginx keeps its old workers if it
-# fails, so wait to see new ones.
-reload_nginx() {
+# Make nginx serve a range. A reload returns before it takes effect, and nginx
+# keeps its old workers if it fails, so wait to see new ones.
+point_nginx_at() {
 	local before
-	sudo nginx -t -q || return 1
 	before=$(nginx_workers) || return 1
-	sudo systemctl reload nginx || return 1
+	sudo -n "$NGINX_SWITCH" switch "$1" || return 1
 	wait_for 30 workers_replaced "$before"
 }
 
@@ -269,15 +242,18 @@ migrate_if_needed() {
 exec 9<"$0"
 flock -n 9 || die "another rollout is running"
 [[ -f .env && -f $SERVERS_FILE ]] || die "needs .env and $SERVERS_FILE (see docs/deployment/docker.md)"
-sudo -v
+cmp -s scripts/first-nginx-switch "$NGINX_SWITCH" ||
+	die "$NGINX_SWITCH is missing or out of date; reinstall it (see docs/deployment/docker.md)"
 old=$(serving_range)
 new=$(wanted_range "$old")
-check_nginx "$old" "$new"
+sudo -n "$NGINX_SWITCH" check "$old" "$new" ||
+	die "nginx is not ready, or $(id -un) may not run $NGINX_SWITCH with sudo (see above)"
+nginx_workers >/dev/null || die "cannot see the host nginx's worker processes"
 
 case ${1:-} in
 --finish)
 	range_healthy "$old" || die "replicas on $old, which nginx should serve, are not all healthy"
-	reload_nginx || die "nginx did not reload; nothing was stopped"
+	point_nginx_at "$old" || die "nginx did not reload; nothing was stopped"
 	finish "$old"
 	exit
 	;;
@@ -310,10 +286,8 @@ wait_for "$HEALTH_TIMEOUT" range_healthy "$new" || {
 
 log "Switching nginx to ports $new"
 trap - EXIT # from here on, --finish completes an interrupted rollout
-write_servers "$new"
-reload_nginx || {
-	write_servers "$old"
-	sudo systemctl reload nginx || true
+point_nginx_at "$new" || {
+	sudo -n "$NGINX_SWITCH" switch "$old" || true
 	docker tag "$image:previous" "$image:latest"
 	die "nginx did not take the new config, so it was put back. Both sets of replicas
 are running. Check nginx, then run 'make prod-rollout-finish' to remove the new ones."

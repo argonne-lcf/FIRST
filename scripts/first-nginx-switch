@@ -1,0 +1,73 @@
+#!/bin/bash
+# The only part of a gateway rollout that needs root: point the host nginx at a
+# range of gateway ports. prod-rollout.sh runs it through sudo.
+#
+#   first-nginx-switch check LIVE NEW   is nginx set up for a rollout?
+#   first-nginx-switch switch RANGE     serve RANGE (7001-7004, or one port) and reload
+#
+# The service user may run this as root, so it must run from a root-owned copy
+# outside the checkout, and must trust nothing it is given. Install, and reinstall
+# after any change here: docs/deployment/docker.md, "Rolling out the gateway".
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+
+SERVERS_FILE=/etc/nginx/first-gateway-servers.conf
+
+die() {
+	echo "first-nginx-switch: $*" >&2
+	exit 1
+}
+
+# Sets first and last. A range starts a block (7001 or 7101) and stays in it.
+parse_range() {
+	[[ $1 =~ ^(7[01]01)(-(7[01][0-9][0-9]))?$ ]] || die "not a gateway port range: $1"
+	first=${BASH_REMATCH[1]}
+	last=${BASH_REMATCH[3]:-$first}
+	((last >= first && last < first + 99)) || die "not a gateway port range: $1"
+}
+
+# Replace the file in one step, so a crash can't leave half of it.
+write_servers() {
+	printf '%s\n' "$1" >"$SERVERS_FILE.tmp"
+	mv "$SERVERS_FILE.tmp" "$SERVERS_FILE"
+}
+
+# If nginx ignored SERVERS_FILE, or also had the ports written elsewhere, a
+# switch would do nothing and the rollout would then stop replicas still in use.
+check() {
+	local config range port named=0 live
+	config=$(nginx -T 2>/dev/null) || die "'nginx -t' fails; fix that first"
+	grep -qF "# configuration file $SERVERS_FILE:" <<<"$config" ||
+		die "nginx does not include $SERVERS_FILE"
+	parse_range "$1"
+	live=$((last - first + 1))
+	for range in "$@"; do
+		parse_range "$range"
+		while read -r port; do
+			((port < first || port > last)) || named=$((named + 1))
+		done < <(grep -v '^[[:space:]]*#' <<<"$config" | grep -oE ':[0-9]{4}\b' | tr -d :)
+	done
+	((named == live)) || die "nginx names gateway ports outside $SERVERS_FILE; remove them"
+}
+
+switch() {
+	local before servers port
+	parse_range "$1"
+	before=$(cat "$SERVERS_FILE")
+	servers="# Written by first-nginx-switch: the gateway replicas in service."
+	for port in $(seq "$first" "$last"); do
+		servers+=$'\n'"server 127.0.0.1:$port max_fails=3 fail_timeout=5s;"
+	done
+	write_servers "$servers"
+	if ! { nginx -t -q && systemctl reload nginx; }; then
+		write_servers "$before"
+		die "nginx did not accept $1; put the previous servers back"
+	fi
+}
+
+case "${1:-} $#" in
+"check 3") check "$2" "$3" ;;
+"switch 2") switch "$2" ;;
+*) die "usage: first-nginx-switch check LIVE NEW | switch RANGE" ;;
+esac

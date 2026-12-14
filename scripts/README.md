@@ -7,6 +7,7 @@ against a live stack. Backup destinations are configurable via `BACKUP_DIR`
 | Script | What it does | Make target |
 | --- | --- | --- |
 | `prod-rollout.sh` | Release a new gateway image in prod with no downtime and no lost logs ([docs](../docs/deployment/docker.md#rolling-out-the-gateway)) | `make prod-rollout` |
+| `first-nginx-switch` | The root-only nginx step of `prod-rollout.sh`; runs from a root-owned copy in `/usr/local/sbin` | — |
 | `pg-backup.sh` | `pg_dump` the database to a gzipped SQL file, keep last N | `make db-backup` |
 | `prom-snapshot.sh` | Snapshot the Prometheus TSDB to a tarball, keep last N | `make prom-snapshot` |
 | `verify-log-shipping.sh` | End-to-end check that logs and large bodies reach S3 and ClickHouse ([docs](../docs/deployment/log-shipping.md)) | — |

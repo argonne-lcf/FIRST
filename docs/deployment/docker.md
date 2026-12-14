@@ -405,17 +405,35 @@ harmless: find replicas by service, not by name.
 - **To roll back**, check out the previous commit and run `make prod-rollout`
   again; choose *skip* if it asks about migrations.
 
-One-time setup on the host, before the first rollout. The ports from 7101
-up, one per replica, must be free:
+Run it as the service user that owns the checkout:
+
+One-time setup on the host, before the first rollout:
+The ports from 7101 up, one per replica, must be free:
 
 ```bash
+# 1. The server list, starting with the ports in use now:
 for port in 7001 7002 7003 7004; do
   echo "server 127.0.0.1:$port max_fails=3 fail_timeout=5s;"
 done | sudo tee /etc/nginx/first-gateway-servers.conf
-# In the app_server upstream, replace the four `server` lines with:
-#   include /etc/nginx/first-gateway-servers.conf;
+
+# 2. In the app_server upstream, replace the four `server` lines with:
+#      include /etc/nginx/first-gateway-servers.conf;
 sudo nginx -t && sudo systemctl reload nginx
+
+# 3. The helper. If you can't read the checkout, let the service user print it:
+sudo -u webportal cat /home/webportal/FIRSTv2/scripts/first-nginx-switch > /tmp/first-nginx-switch
+less /tmp/first-nginx-switch   # it will run as root: read it first
+sudo install -o root -g root -m 755 /tmp/first-nginx-switch /usr/local/sbin/first-nginx-switch
+
+# 4. Let the service user run it, and nothing else, as root. Add this line with
+#    `sudo visudo -f /etc/sudoers.d/first-rollout`:
+#      webportal ALL=(root) NOPASSWD: /usr/local/sbin/first-nginx-switch
 ```
+
+!!! warning "Keep the installed helper out of the checkout"
+    Never point the sudo rule at the copy in the checkout: the service user can
+    edit that one, so the rule would give it full root. Repeat step 3 when the
+    script changes; `make prod-rollout` refuses to run until the two match.
 
 Prod keeps Prometheus on `127.0.0.1:9090` for local snapshots and publishes the
 analytics proxy (`compose.analytics.yaml`) on `140.221.33.25:9090`. Issue
