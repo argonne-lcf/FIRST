@@ -13,6 +13,7 @@ from starlette.datastructures import Headers
 from first_common.schema.endpoints.base import SESSION_HEADER, UPSTREAM_USER_ID_HEADER
 from first_common.schema.endpoints.generic import GenericTaskPayload
 from first_common.schema.endpoints.llm import OpenAIChatCompletionsPayload
+from first_common.schema.endpoints.systemone import SystemOnePayload
 from first_common.schema.endpoints.token_estimation import TokenEstimate
 from first_gateway.apiserver import backend_client_manager as bcm
 from first_gateway.apiserver.inference import (
@@ -250,6 +251,50 @@ async def test_unary_relays_backend_body_as_received(
     assert seen == [("/v1/chat/completions", {"model": "m", "messages": []})]
 
 
+async def test_systemone_unary_preserves_body_and_settles_derived_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = b'{"answers": {"urgent": {"noul": 0.9}},   "usage": '
+    raw += b'{"input_tokens": 17, "output_tokens": 3}}'
+    seen: list[tuple[str, dict[str, object]]] = []
+
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        seen.append((request.path, await request.json()))
+        return web.Response(body=raw, content_type="application/json")
+
+    model = _config("https://backend.example/v1").models[0]
+    deployment = model.deployments[0]
+    payload = SystemOnePayload(
+        model="m",
+        state={"ticket": "down"},
+        questions={"urgent": {"type": "noul"}},
+        images=["data:image/png;base64,AAAA"],  # type: ignore[call-arg]
+    )
+    client = await fake.serve_backend(upstream)
+    service = _service(monkeypatch)
+    response = await service._handle_unary(
+        client, payload, model, deployment, deployment.backends[0]
+    )
+
+    assert response.body == raw
+    assert response.media_type == "application/json"
+    assert seen == [
+        (
+            "/v1/systemone",
+            {
+                "model": "m",
+                "state": {"ticket": "down"},
+                "questions": {"urgent": {"type": "noul"}},
+                "images": ["data:image/png;base64,AAAA"],
+            },
+        )
+    ]
+    settle = service.admission_controller.settle
+    assert isinstance(settle, AsyncMock)
+    assert settle.await_args is not None
+    assert settle.await_args.kwargs["actual_tokens"] == 20
+
+
 async def test_stream_relays_backend_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
     model = _config("https://backend.example/v1").models[0]
     deployment = model.deployments[0]
@@ -367,6 +412,26 @@ async def test_timed_out_task_is_not_retried(monkeypatch: pytest.MonkeyPatch) ->
     model = _config("https://backend.example/v1").models[0]
     deployment = model.deployments[0]
     payload = GenericTaskPayload(model="m", endpoint="segmentation")
+    client = await fake.serve_backend(
+        upstream, timeout=aiohttp.ClientTimeout(sock_read=0.05)
+    )
+    with pytest.raises(_UpstreamFailure) as exc:
+        await _service(monkeypatch)._handle_unary(
+            client, payload, model, deployment, deployment.backends[0]
+        )
+    assert exc.value.retryable is False
+
+
+async def test_timed_out_systemone_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        await asyncio.sleep(1.0)
+        return web.json_response({})
+
+    model = _config("https://backend.example/v1").models[0]
+    deployment = model.deployments[0]
+    payload = SystemOnePayload(model="m", state="probe", questions={"q": {}})
     client = await fake.serve_backend(
         upstream, timeout=aiohttp.ClientTimeout(sock_read=0.05)
     )

@@ -1,11 +1,13 @@
-"""Token-usage extraction for the three upstream LLM dialects the gateway
+"""Token-usage extraction for the upstream inference dialects the gateway
 proxies:
 
     OpenAI Chat Completions   /v1/chat/completions   streaming + unary
     OpenAI Responses API      /v1/responses          streaming + unary
     Anthropic Messages        /v1/messages           streaming + unary
+    OpenAI Embeddings         /v1/embeddings         unary
+    SystemOne                 /v1/systemone          unary
 
-Each dialect reports usage differently; this module normalizes all six cases
+Each dialect reports usage differently; this module normalizes the responses
 into a single :class:`TokenUsage`.
 
 Where usage lives, per dialect:
@@ -33,6 +35,10 @@ Where usage lives, per dialect:
                     NOTE: Anthropic's input_tokens EXCLUDES cached tokens,
                     and there is no total: :func:`_anthropic_total` adds it up.
 
+  SystemOne         unary:  top-level ``usage`` {input_tokens, output_tokens}.
+                    SystemOne reports no total and normally has zero output
+                    tokens; :class:`SystemOneAdapter` adds input and output.
+
 Streaming extraction does no per-chunk work: the relay already keeps the whole
 stream for the InferenceLog, so :func:`usage_events` runs once when the stream
 ends. It cuts out the first and last SSE events whose raw bytes contain
@@ -53,13 +59,13 @@ from typing import Any
 
 @dataclass(slots=True)
 class TokenUsage:
-    """Normalized token counts, unified across all three dialects.
+    """Normalized token counts, unified across the upstream dialects.
 
     - ``input_tokens`` excludes cache reads for Anthropic (reported separately in
       ``cache_read_tokens``).
     - ``reasoning_tokens`` is a subset of ``output_tokens``.
     - ``total_tokens`` counts every input token, cached or not, plus output, as
-      OpenAI's does. Anthropic reports no total, so it is computed there.
+      OpenAI's does. Anthropic and SystemOne omit it, so it is computed there.
     - Any field may be ``None`` when the upstream dialect does not report it.
     """
 
@@ -333,9 +339,31 @@ class EmbeddingsAdapter(BaseAdapter):
         return _from_chat(obj.get("usage")) if isinstance(obj, dict) else TokenUsage()
 
 
+class SystemOneAdapter(BaseAdapter):
+    """SystemOne usage has input counts but no generated total."""
+
+    def parse_unary(self, body: str | bytes | dict[str, Any]) -> TokenUsage:
+        try:
+            obj = json.loads(body) if isinstance(body, (bytes, str)) else body
+        except (ValueError, UnicodeDecodeError):
+            return TokenUsage()
+        if not isinstance(obj, dict) or not isinstance(obj.get("usage"), dict):
+            return TokenUsage()
+
+        raw = obj["usage"]
+        usage = TokenUsage(
+            input_tokens=raw.get("input_tokens"),
+            output_tokens=raw.get("output_tokens"),
+        )
+        if usage.input_tokens is not None and usage.output_tokens is not None:
+            usage.total_tokens = usage.input_tokens + usage.output_tokens
+        return usage
+
+
 USAGE_PARSERS: dict[str, BaseAdapter] = {
     "chat/completions": ChatCompletionsAdapter(),
     "responses": ResponsesAdapter(),
     "messages": AnthropicMessagesAdapter(),
     "embeddings": EmbeddingsAdapter(),
+    "systemone": SystemOneAdapter(),
 }

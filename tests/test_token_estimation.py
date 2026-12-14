@@ -14,6 +14,7 @@ from first_common.schema.endpoints.llm import (
     OpenAIEmbeddingsPayload,
     OpenAIResponsesPayload,
 )
+from first_common.schema.endpoints.systemone import SystemOnePayload
 from first_common.schema.endpoints.token_estimation import (
     CHARS_PER_TOKEN,
     DEFAULT_OUTPUT_ESTIMATE,
@@ -522,3 +523,94 @@ def test_embeddings_estimate_basis() -> None:
     assert OpenAIEmbeddingsPayload(model="m", input=[1, 2]).estimate_tokens(
         None
     ) == TokenEstimate(total_estimated_tokens=2)
+
+
+# --------------------------------------------------------------------------
+# SystemOne: one shared prefill, no generated output
+# --------------------------------------------------------------------------
+
+
+def _systemone(**overrides: object) -> SystemOnePayload:
+    values: dict[str, object] = {
+        "model": "example/decision-model",
+        "state": {"ticket": "Checkout is unavailable"},
+        "questions": {"urgent": {"type": "noul", "instructions": "Is this urgent?"}},
+    }
+    return SystemOnePayload.model_validate(values | overrides)
+
+
+def test_systemone_payload_is_opaque_and_unary_only() -> None:
+    images = ["data:image/png;base64,AAAA"]
+    payload = _systemone(
+        state=[{"arbitrary": [1, True, None]}],
+        questions={"free-form": {"future_question_type": {"anything": "goes"}}},
+        images=images,
+        media_kwargs={"detail": "high"},
+        stream=False,
+    )
+    dumped = payload.model_dump(exclude_unset=True, exclude={"endpoint"})
+    assert dumped["state"] == [{"arbitrary": [1, True, None]}]
+    assert dumped["questions"] == payload.questions
+    assert dumped["images"] == images
+    assert dumped["media_kwargs"] == {"detail": "high"}
+    assert "stream" not in dumped
+
+    with pytest.raises(ValueError):
+        _systemone(stream=True)
+    with pytest.raises(ValueError):
+        _systemone(questions={})
+    with pytest.raises(ValueError):
+        _systemone(questions=[])
+
+
+def test_systemone_estimates_state_once_and_all_questions_once() -> None:
+    one = _systemone()
+    state_chars = len('{"ticket":"Checkout is unavailable"}')
+    one_question_chars = len(
+        '{"urgent":{"type":"noul","instructions":"Is this urgent?"}}'
+    )
+    assert one.estimate_tokens(None) == TokenEstimate(
+        total_estimated_tokens=(state_chars + one_question_chars) // CHARS_PER_TOKEN,
+        input_chars=state_chars + one_question_chars,
+    )
+
+    two = _systemone(
+        questions={
+            "urgent": {"type": "noul", "instructions": "Is this urgent?"},
+            "team": {
+                "type": "choice",
+                "criteria": {"billing": None, "technical": None},
+            },
+        }
+    )
+    two_question_chars = one_question_chars + len(
+        ',"team":{"type":"choice","criteria":{"billing":null,"technical":null}}'
+    )
+    assert two.estimate_tokens(None).input_chars == state_chars + two_question_chars
+
+
+def test_systemone_uses_learned_input_ratio_but_no_output_allowance() -> None:
+    payload = _systemone()
+    baseline = payload.estimate_tokens(None)
+    learned = payload.estimate_tokens(None, chars_per_token=2.0, output_estimate=9999)
+    assert learned == TokenEstimate(
+        total_estimated_tokens=baseline.input_chars // 2,
+        est_chars_per_token=2.0,
+        input_chars=baseline.input_chars,
+    )
+
+
+def test_systemone_ignores_base64_media_extensions_for_estimation() -> None:
+    text_only = _systemone().estimate_tokens(None)
+    with_media = _systemone(
+        images=[f"data:image/png;base64,{BLOB}"],
+        videos=[[{"base64": BLOB}]],
+        media_kwargs={"blob": BLOB},
+    )
+    assert with_media.estimate_tokens(None) == text_only
+    assert with_media.model_dump()["images"] == [f"data:image/png;base64,{BLOB}"]
+
+
+def test_systemone_estimate_clamps_to_context() -> None:
+    payload = _systemone()
+    assert payload.estimate_tokens(3).total_estimated_tokens == 3

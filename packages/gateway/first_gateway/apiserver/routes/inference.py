@@ -14,6 +14,7 @@ from first_common.schema.endpoints.models import (
     ModelListResponse,
     api_protocols,
 )
+from first_common.schema.endpoints.systemone import SystemOnePayload
 
 from ...database.redis.router_config import ModelConfig, RouterConfig
 from ...services.orchestration import get_name_from_slug
@@ -90,6 +91,14 @@ async def tasks(
     return await inference.submit_inference(payload)
 
 
+@federated_router.post("/systemone", response_model=None)
+async def systemone(
+    inference: InferenceServiceDep,
+    payload: SystemOnePayload,
+) -> Response:
+    return await inference.submit_inference(payload)
+
+
 @federated_router.get("/models", response_model=ModelListResponse)
 async def list_models(config: RouterConfigDep, user: AuthUser) -> ModelListResponse:
     return ModelListResponse(
@@ -149,6 +158,17 @@ async def deployment_tasks(
     deployment_slug: str,
     inference: InferenceServiceDep,
     payload: GenericTaskPayload,
+) -> Response:
+    return await inference.submit_inference(
+        payload, deployment_name=get_name_from_slug(deployment_slug)
+    )
+
+
+@deployment_router.post("/systemone", response_model=None)
+async def deployment_systemone(
+    deployment_slug: str,
+    inference: InferenceServiceDep,
+    payload: SystemOnePayload,
 ) -> Response:
     return await inference.submit_inference(
         payload, deployment_name=get_name_from_slug(deployment_slug)

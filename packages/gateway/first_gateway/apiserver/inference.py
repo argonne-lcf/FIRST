@@ -517,9 +517,12 @@ class InferenceService:
                     f"Request error contacting backend for model {model.name}.",
                     exc_info=True,
                 )
-                # A timed-out task may still be running: don't start it over
-                # elsewhere.
-                retryable = not (is_task and is_read_timeout(exc))
+                # A non-idempotent request may still be running after a read
+                # timeout: don't start it over elsewhere.
+                retryable = not (
+                    (is_task or payload.endpoint == "systemone")
+                    and is_read_timeout(exc)
+                )
                 raise _transport_failure(exc, retryable=retryable)
 
             if status_code != 200:

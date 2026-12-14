@@ -290,3 +290,27 @@ def test_messages_stream_without_final_delta_has_no_total() -> None:
     usage = USAGE_PARSERS["messages"].parse_stream(*usage_events(raw))
     assert usage.input_tokens == 10
     assert usage.total_tokens is None
+
+
+# --------------------------------------------------------------------------
+# SystemOne: totals are derived from input + output
+# --------------------------------------------------------------------------
+
+
+def test_systemone_unary_computes_missing_total() -> None:
+    body = b'{"answers": {}, "usage": {"input_tokens": 17, "output_tokens": 3}}'
+    assert USAGE_PARSERS["systemone"].parse_unary(body) == TokenUsage(
+        input_tokens=17, output_tokens=3, total_tokens=20
+    )
+
+
+def test_systemone_unary_zero_output_still_charges_input() -> None:
+    usage = USAGE_PARSERS["systemone"].parse_unary(
+        {"usage": {"input_tokens": 17, "output_tokens": 0, "total_tokens": 999}}
+    )
+    assert usage == TokenUsage(input_tokens=17, output_tokens=0, total_tokens=17)
+
+
+def test_systemone_unary_missing_usage_is_tolerated() -> None:
+    assert USAGE_PARSERS["systemone"].parse_unary(b"not json") == TokenUsage()
+    assert USAGE_PARSERS["systemone"].parse_unary({"answers": {}}) == TokenUsage()

@@ -216,6 +216,19 @@ def test_proxy_paths_come_from_model_endpoints_and_metrics_path() -> None:
     ]
 
 
+def test_systemone_proxy_path_and_exact_nginx_location(manager: NginxManager) -> None:
+    request = _replica_request(
+        supported_endpoints=["systemone"], prometheus_metrics_path=None
+    )
+    assert request.proxy_paths == ["/v1/systemone"]
+
+    rendered = manager.render_config(
+        [ReplicaUpstream("decision", "/tmp/decision.sock", tuple(request.proxy_paths))]
+    )
+    assert "location = /replicas/decision/v1/systemone" in rendered
+    assert "proxy_pass http://replica_1/v1/systemone;" in rendered
+
+
 def test_replica_exposes_only_its_declared_paths(manager: NginxManager) -> None:
     rendered = manager.render_config(
         [

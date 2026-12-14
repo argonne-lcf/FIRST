@@ -21,7 +21,15 @@ from first_common.errors import (
     TooManyRequests,
 )
 
-from .fixtures.alcf_ai import FakeGateway, cold_start_response, error_body, sse
+from .fixtures.alcf_ai import (
+    FakeGateway,
+    cold_start_response,
+    error_body,
+    sse,
+)
+from .fixtures.alcf_ai import (
+    model as catalog_model,
+)
 
 # --- raise_for_status -----------------------------------------------------------------
 
@@ -264,6 +272,45 @@ def test_task_posts_generic_payload(
     }
 
 
+def test_systemone_posts_unary_payload_and_preserves_usage(
+    sdk_client: InferenceClient, gateway: FakeGateway
+) -> None:
+    response_body = {
+        "model": "decision-backend",
+        "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+        "usage": {"input_tokens": 17, "output_tokens": 0},
+    }
+    gateway.routes["POST /api/federated/v1/systemone"] = httpx.Response(
+        200, json=response_body
+    )
+    result = sdk_client.inference.systemone(
+        "decision-model",
+        {"ticket": "down"},
+        {"urgent": {"type": "noul"}},
+        images=["data:image/png;base64,AAAA"],
+    )
+    assert result == response_body
+    assert "total_tokens" not in result["usage"]
+    assert gateway.last_json == {
+        "model": "decision-model",
+        "state": {"ticket": "down"},
+        "questions": {"urgent": {"type": "noul"}},
+        "images": ["data:image/png;base64,AAAA"],
+    }
+
+
+def test_systemone_deployment_route_uses_slug(
+    sdk_client: InferenceClient, gateway: FakeGateway
+) -> None:
+    gateway.routes["POST /api/deployments/tara~example~decision-model/v1/systemone"] = (
+        httpx.Response(200, json={"answers": {}})
+    )
+    result = sdk_client.deployment("tara/example/decision-model").systemone(
+        "example/decision-model", "probe", {"ready": {"type": "noul"}}
+    )
+    assert result == {"answers": {}}
+
+
 def test_sam3_wrapper_maps_to_task_and_decodes_labelmap(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
@@ -454,3 +501,48 @@ def test_warmup_times_out(sdk_client: InferenceClient, gateway: FakeGateway) -> 
 def test_warmup_requires_payload_for_task_models(sdk_client: InferenceClient) -> None:
     with pytest.raises(ValueError, match="No default probe"):
         sdk_client.inference.warmup("facebook/sam3")
+
+
+def test_systemone_only_model_has_noul_warmup_probe(
+    sdk_client: InferenceClient, gateway: FakeGateway
+) -> None:
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(
+        200,
+        json=[
+            catalog_model(
+                "example/decision-model", ["systemone"], aliases=["decision-model"]
+            )
+        ],
+    )
+    attempts = 0
+
+    def probe(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return cold_start_response(eta=30)
+        return httpx.Response(
+            200,
+            json={
+                "answers": {"ready": {"type": "noul", "noul": 1.0}},
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        )
+
+    gateway.routes["POST /api/federated/v1/systemone"] = probe
+    endpoint, payload = sdk_client.inference.probe_request("decision-model")
+    assert endpoint == "systemone"
+    assert payload["questions"] == {
+        "ready": {
+            "type": "noul",
+            "instructions": "Does the state contain a benign readiness probe?",
+        }
+    }
+
+    statuses: list[StartupStatus] = []
+    sdk_client.inference.warmup(
+        "decision-model", on_status=statuses.append, sleep=lambda _: None
+    )
+    assert attempts == 2
+    assert gateway.last_json["model"] == "decision-model"
+    assert [s.startup_eta_sec for s in statuses] == [30]

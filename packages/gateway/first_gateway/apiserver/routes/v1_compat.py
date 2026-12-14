@@ -20,6 +20,7 @@ from first_common.schema.endpoints.llm import (
 )
 from first_common.schema.endpoints.models import api_protocols
 from first_common.schema.endpoints.staging import StagingArea
+from first_common.schema.endpoints.systemone import SystemOnePayload
 from first_common.schema.types import HealthCheckResult, PilotDeploymentState
 
 from ...database import models as db
@@ -341,7 +342,8 @@ async def _submit(
     payload: OpenAIChatCompletionsPayload
     | OpenAIResponsesPayload
     | AnthropicMessagesPayload
-    | OpenAIEmbeddingsPayload,
+    | OpenAIEmbeddingsPayload
+    | SystemOnePayload,
 ) -> Response:
     model = config.models_by_name.get(payload.model) or config.models_by_alias.get(
         payload.model
@@ -423,5 +425,16 @@ async def embeddings(
     inference: InferenceServiceDep,
     config: RouterConfigDep,
     payload: OpenAIEmbeddingsPayload,
+) -> Response:
+    return await _submit(inference, cluster, framework, config, payload)
+
+
+@router.post("/{cluster}/{framework}/v1/systemone", response_model=None)
+async def systemone(
+    cluster: str,
+    framework: str,  # path segment; irrelevant to routing in V2
+    inference: InferenceServiceDep,
+    config: RouterConfigDep,
+    payload: SystemOnePayload,
 ) -> Response:
     return await _submit(inference, cluster, framework, config, payload)

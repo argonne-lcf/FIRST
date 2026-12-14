@@ -104,6 +104,39 @@ Explicit `--model` takes precedence over both. Without `--api`, the first
 dialect the model supports is used (Chat Completions, then Responses, then
 Messages).
 
+### Decisions with SystemOne
+
+SystemOne is a unary protocol for choice, score, and `noul` questions about
+shared text or JSON state. Use the exact canonical model name or a deliberately
+configured alias from the catalog; arbitrary model names are not inferred.
+
+```python
+from alcf_ai import InferenceClient
+
+with InferenceClient() as client:
+    result = client.inference.systemone(
+        "my-decision-model",
+        "My Stripe integration keeps failing. Please help ASAP.",
+        {
+            "urgency": {
+                "type": "noul",
+                "instructions": "Does this message express urgency?",
+            }
+        },
+    )
+    print(result["answers"]["urgency"]["noul"])
+```
+
+Pin a deployment with `client.deployment(name).systemone(...)`. SystemOne-only
+models also work with `client.inference.warmup("my-decision-model")`: the
+default probe sends one harmless `noul` question while the first request
+triggers the cold start. There is no streaming API.
+
+Extension fields such as `images`, `videos`, and `media_kwargs` pass through
+unchanged. FIRST does not fetch media or duplicate its schema; the backend
+controls which inputs it accepts and all URL/media retrieval security. Inline
+base64 media is not counted as prompt text by FIRST's admission estimate.
+
 ### Non-LLM task models
 
 Models such as segmentation services expose task endpoints instead of LLM

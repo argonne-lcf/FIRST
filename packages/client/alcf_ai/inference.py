@@ -8,6 +8,10 @@ LLM endpoints (all support streaming via SSE):
     messages           Anthropic Messages
     embeddings         OpenAI Embeddings (unary)
 
+Decision endpoints (unary only):
+
+    systemone          SystemOne typed questions over shared text/JSON state
+
 Non-LLM models are reached through the generic ``tasks`` route, where the
 request body names the backend ``endpoint`` to invoke.
 
@@ -27,7 +31,13 @@ from ._http import SSEEvent, iter_sse, raise_for_status
 if TYPE_CHECKING:
     from .client import InferenceClient
 
-LLM_ENDPOINTS = ("chat/completions", "responses", "messages", "embeddings")
+LLM_ENDPOINTS = (
+    "chat/completions",
+    "responses",
+    "messages",
+    "embeddings",
+    "systemone",
+)
 
 # Minimal requests used to trigger and observe a cold start.
 _PROBE_PAYLOADS: dict[str, dict[str, Any]] = {
@@ -38,6 +48,15 @@ _PROBE_PAYLOADS: dict[str, dict[str, Any]] = {
     "messages": {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1},
     "responses": {"input": "Hi", "max_output_tokens": 16},
     "embeddings": {"input": "Hi"},
+    "systemone": {
+        "state": "Gateway warmup probe.",
+        "questions": {
+            "ready": {
+                "type": "noul",
+                "instructions": "Does the state contain a benign readiness probe?",
+            }
+        },
+    },
 }
 _DEFAULT_POLL_SEC = 10
 _MAX_POLL_SEC = 30
@@ -218,6 +237,21 @@ class InferenceAPI:
     def embeddings(self, model: str, input: Any, **params: Any) -> dict[str, Any]:
         """OpenAI Embeddings."""
         return self.post("embeddings", {"model": model, "input": input, **params})
+
+    # --- SystemOne decisions --------------------------------------------------
+
+    def systemone(
+        self,
+        model: str,
+        state: Any,
+        questions: dict[str, Any],
+        **params: Any,
+    ) -> dict[str, Any]:
+        """Answer typed questions about shared state with one unary request."""
+        return self.post(
+            "systemone",
+            {"model": model, "state": state, "questions": questions, **params},
+        )
 
     # --- Generic (non-LLM) tasks ------------------------------------------------
 
