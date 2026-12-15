@@ -11,6 +11,7 @@ from first_common.errors import (
     NotFound,
     RequestTooLarge,
     ServiceUnavailable,
+    StartupBlocked,
     TooManyRequests,
 )
 from first_common.schema.resources.spec import RetiredDeployment
@@ -289,6 +290,10 @@ def cold_start_error(
 
     When every deployment is on a cluster under maintenance, the maintenance
     notice replaces the startup outlook; otherwise any notices are appended.
+
+    When no deployment can make progress and at least one is blocked (see
+    `DeploymentConfig.blocked`), return `StartupBlocked` without Retry-After so
+    clients stop instead of waiting for a start that will not happen.
     """
     reject_reason = f"capacity:{CapacityReason.NO_CANDIDATES.value}"
     now = datetime.now(timezone.utc)
@@ -312,6 +317,22 @@ def cold_start_error(
                 "reject_reason": reject_reason,
                 "startup_eta_sec": None,
                 "typical_startup_sec": None,
+                "maintenance_notices": notices,
+            },
+        )
+
+    blocked = {d.name: d.blocked for d in deployments if d.blocked}
+    stuck = [
+        d for d in deployments if d.blocked or (d.maintenance_notice and not d.incoming)
+    ]
+    if blocked and len(stuck) == len(deployments):
+        reasons = "; ".join(f"{name}: {why}" for name, why in blocked.items())
+        return StartupBlocked(
+            f"Model {model.name} cannot start: {reasons.rstrip('.')}."
+            + maintenance_suffix(notices),
+            info={
+                "reject_reason": "capacity:blocked",
+                "blocked_reasons": blocked,
                 "maintenance_notices": notices,
             },
         )

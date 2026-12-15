@@ -39,6 +39,24 @@ SUBMISSIONS_HALTED = (
     "start failures; an admin must reset the cluster."
 )
 
+# Pending messages that mean the replica will not be placed until something
+# outside this controller changes (capacity frees up, an admin intervenes).
+# IN_MAINTENANCE is left out: the RouterConfig reports maintenance separately.
+_BLOCKED_PREFIXES = tuple(
+    template.split("{", 1)[0]
+    for template in (
+        AT_CAPACITY,
+        SCHEDULER_UNREACHABLE,
+        EXCEEDS_NODES_PER_JOB,
+        SUBMISSIONS_HALTED,
+    )
+)
+
+
+def placement_blocked(state_message: str) -> bool:
+    """Whether a pending replica's message says placement cannot proceed."""
+    return state_message.startswith(_BLOCKED_PREFIXES)
+
 
 def _free_gpus(job: PilotJob) -> set[tuple[int, int]]:
     """The (node, gpu) coordinates on ``job`` not currently claimed."""

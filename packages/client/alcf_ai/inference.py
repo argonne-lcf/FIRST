@@ -19,7 +19,12 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, overload
 
-from first_common.errors import FirstError, ServiceUnavailable, TooManyRequests
+from first_common.errors import (
+    FirstError,
+    ServiceUnavailable,
+    StartupBlocked,
+    TooManyRequests,
+)
 from first_common.schema.endpoints.models import ModelInfo, ModelListResponse
 
 from ._http import SSEEvent, iter_sse, raise_for_status
@@ -265,6 +270,7 @@ class InferenceAPI:
         with the autoscaler, and each cold-start 503 reports the startup ETA via
         ``on_status``.  Returns the seconds waited once a request is admitted.
         A 503 without startup hints (saturated backend) also counts as ready.
+        A model that cannot start without an admin raises ``StartupBlocked``.
         ``sleep`` is called between polls (injectable for live countdowns).
         """
         if payload is None:
@@ -276,6 +282,8 @@ class InferenceAPI:
             try:
                 self.post(endpoint, payload)
                 return time.monotonic() - start
+            except StartupBlocked:
+                raise
             except ServiceUnavailable as exc:
                 status = StartupStatus.from_error(exc)
                 if status is None:

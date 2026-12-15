@@ -248,7 +248,8 @@ def with_startup_wait(
 ) -> T:
     """
     Run ``request``; on a cold-start 503, show the startup ETA countdown and
-    retry (until ``timeout``) instead of failing.
+    retry (until ``timeout``) instead of failing.  Any other 503, including
+    ``StartupBlocked`` (nothing can start without an admin), fails at once.
     """
     deadline = time.monotonic() + timeout
     while True:

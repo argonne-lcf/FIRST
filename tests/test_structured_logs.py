@@ -627,6 +627,20 @@ async def test_upstream_4xx_names_deployment(client: httpx.AsyncClient) -> None:
     )
     assert resp.status_code == 400
     assert resp.headers[DEPLOYMENT_HEADER] == "dep-open"
+    assert resp.json()["error"]["code"] == "bad_request"
+    assert resp.json()["error"]["message"] == "bad request"
+
+
+async def test_upstream_404_is_coded_not_found(client: httpx.AsyncClient) -> None:
+    _seed_streaming_config()
+    await _inject_backend(backend.respond(404, json={"error": "not_found"}))
+    resp = await client.post(
+        "/api/federated/v1/chat/completions",
+        headers=auth_header(USER_TOKEN),
+        json=_CHAT,
+    )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "not_found"
 
 
 # --------------------------------------------------------------------------

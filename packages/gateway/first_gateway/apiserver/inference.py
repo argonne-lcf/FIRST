@@ -471,11 +471,14 @@ class InferenceService:
         """Classify a non-200 upstream response and raise the right error."""
         logger.warning(f"Backend error {status_code} for model {model_name}: {body}")
         if 400 <= status_code < 500:
-            # Propagate the backend's status and content to the caller as-is.
-            raise FirstError(
+            # Propagate the backend's status and content to the caller as-is,
+            # coded by the status (e.g. not_found), not the default internal_error.
+            exc = FirstError(
                 body or f"Upstream model server returned status {status_code}.",
                 status_code=status_code,
             )
+            exc.code = exc.status_code.phrase.lower().replace(" ", "_")
+            raise exc
         raise _UpstreamFailure(
             f"HTTP {status_code}", retryable=status_code in _RETRYABLE_STATUS
         )

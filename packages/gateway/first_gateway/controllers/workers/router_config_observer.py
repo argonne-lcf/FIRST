@@ -19,10 +19,37 @@ from ...database.redis.router_config import (
     RouterConfig,
 )
 from ..worker import Worker
+from .replica_placement import placement_blocked
 
 logger = logging.getLogger(__name__)
 
 _INCOMING = {ReplicaState.pending, ReplicaState.placed, ReplicaState.launching}
+_ASSIGNED = {ReplicaState.placed, ReplicaState.launching}
+
+
+def _blocked_reason(
+    dep: db.PilotDeployment, retained: list[db.PilotReplica]
+) -> str | None:
+    """
+    Why ``dep``, with no replica ready and its cluster not in maintenance,
+    cannot get one serving without outside help; None if it can.
+    """
+    if dep.consecutive_launch_failures > dep.max_consecutive_launch_failures:
+        return (
+            f"Deployment halted after {dep.consecutive_launch_failures} "
+            "consecutive failed launches; an admin must reset it."
+        )
+    if any(r.state in _ASSIGNED for r in retained):
+        return None
+    pending = [r for r in retained if r.state == ReplicaState.pending]
+    if pending:
+        # Placement records why it cannot place each pending replica.
+        if all(placement_blocked(r.state_message) for r in pending):
+            return pending[0].state_message
+        return None
+    if dep.desired_replicas == 0 and dep.scaling_strategy is None:
+        return "Not configured to start on demand; an admin must scale it up."
+    return None
 
 
 class RouterConfigObserver(Worker):
@@ -136,6 +163,9 @@ class RouterConfigObserver(Worker):
             # pilot is starting; the rest wait for maintenance to end.
             incoming_states = {ReplicaState.launching} if notice else _INCOMING
             incoming = [r for r in retained if r.state in incoming_states]
+            blocked = (
+                None if healthy_replicas or notice else _blocked_reason(dep, retained)
+            )
             result.append(
                 DeploymentConfig(
                     kind="pilot",
@@ -160,6 +190,7 @@ class RouterConfigObserver(Worker):
                     ),
                     last_startup_sec=dep.last_startup_sec,
                     maintenance_notice=notice,
+                    blocked=blocked,
                 )
             )
         return result

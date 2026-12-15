@@ -158,6 +158,22 @@ def cold_start_response(eta: int | None, typical: int | None = 120) -> httpx.Res
     )
 
 
+def blocked_response() -> httpx.Response:
+    """The gateway's StartupBlocked 503: no startup hints, no Retry-After."""
+    return httpx.Response(
+        503,
+        content=error_body(
+            "startup_blocked",
+            "Model x cannot start: c/x: Pilot submissions on this cluster are halted.",
+            {
+                "reject_reason": "capacity:blocked",
+                "blocked_reasons": {"c/x": "Pilot submissions are halted."},
+            },
+        ),
+        headers={"content-type": "application/json"},
+    )
+
+
 def sse(*events: dict[str, Any] | str, done: bool = False) -> bytes:
     """Encode events as an SSE body; strings are ``event: <name>`` markers."""
     out: list[str] = []

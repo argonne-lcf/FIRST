@@ -44,6 +44,11 @@ class DeploymentConfig(BaseModel):
     # The hosting cluster's maintenance notice, reported on 503s.
     maintenance_notice: str | None = None
 
+    # Why this deployment, with nothing serving, cannot get a replica serving
+    # without outside help (halted, not autoscaled, unplaceable); None if it
+    # can. The 503 path fails fast when every deployment is blocked.
+    blocked: str | None = None
+
     def startup_eta_sec(self, now: datetime) -> float | None:
         """Seconds until the earliest incoming replica is expected to be ready."""
         if self.earliest_placed_at is None or self.last_startup_sec is None:

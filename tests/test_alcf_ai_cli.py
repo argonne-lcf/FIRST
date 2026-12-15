@@ -13,10 +13,12 @@ from typer.testing import CliRunner
 import alcf_ai.cli as cli_module
 from alcf_ai import InferenceClient
 from alcf_ai.cli import cli
+from first_common.errors import StartupBlocked
 
 from .fixtures.alcf_ai import (
     CATALOG_MODELS,
     FakeGateway,
+    blocked_response,
     cold_start_response,
     pilot_deployment,
     sse,
@@ -378,6 +380,28 @@ def test_chat_waits_through_cold_start(
         cli, ["chat", "-m", "gpt-oss-120b", "--api", "chat", "--no-wait", "hi"]
     )
     assert result.exit_code != 0 and len(attempts) == 1
+
+
+def test_chat_fails_fast_when_startup_blocked(gateway: FakeGateway) -> None:
+    attempts: list[int] = []
+
+    def chat(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return blocked_response()
+
+    gateway.routes["POST /api/federated/v1/chat/completions"] = chat
+    result = runner.invoke(
+        cli, ["chat", "-m", "gpt-oss-120b", "--api", "chat", "--no-stream", "hi"]
+    )
+    assert result.exit_code != 0 and len(attempts) == 1
+    assert isinstance(result.exception, StartupBlocked)
+
+
+def test_models_warmup_fails_fast_when_startup_blocked(gateway: FakeGateway) -> None:
+    gateway.routes["POST /api/federated/v1/chat/completions"] = blocked_response()
+    result = runner.invoke(cli, ["models", "warmup", "gpt-oss-120b"])
+    assert isinstance(result.exception, StartupBlocked)
+    assert "is ready" not in result.output
 
 
 def test_models_warmup(gateway: FakeGateway) -> None:

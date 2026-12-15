@@ -2,12 +2,18 @@
 503 message built from them."""
 
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
+from first_common.errors import StartupBlocked
 from first_common.schema.types import (
     OverloadPolicy,
     ReplicaState,
     RouterParams,
     UsagePolicy,
+)
+from first_gateway.controllers.workers.replica_placement import (
+    AT_CAPACITY,
+    SUBMISSIONS_HALTED,
 )
 from first_gateway.controllers.workers.router_config_observer import (
     RouterConfigObserver,
@@ -27,6 +33,7 @@ def _dep(
     last_startup_sec: float | None = None,
     cluster_name: str = "c",
     maintenance_notice: str | None = None,
+    blocked: str | None = None,
 ) -> DeploymentConfig:
     return DeploymentConfig(
         kind="pilot",
@@ -45,6 +52,7 @@ def _dep(
             else None
         ),
         last_startup_sec=last_startup_sec,
+        blocked=blocked,
     )
 
 
@@ -164,13 +172,76 @@ def test_pinned_deployment_ignores_other_clusters_maintenance() -> None:
     assert exc.info["maintenance_notices"] == {}
 
 
+def test_all_blocked_fails_fast_without_retry_after() -> None:
+    model = _model(
+        _dep("a", incoming=True, last_startup_sec=80, blocked="Cluster halted."),
+        _dep("b", blocked="Not configured to start on demand."),
+    )
+    exc = cold_start_error(model, 15, " Retry in 15 seconds.")
+    assert isinstance(exc, StartupBlocked)
+    assert exc.retry_after_sec is None
+    assert str(exc) == (
+        "Model open/model cannot start: a: Cluster halted.; "
+        "b: Not configured to start on demand."
+    )
+    assert exc.info == {
+        "reject_reason": "capacity:blocked",
+        "blocked_reasons": {
+            "a": "Cluster halted.",
+            "b": "Not configured to start on demand.",
+        },
+        "maintenance_notices": {},
+    }
+
+
+def test_one_progressing_deployment_keeps_the_startup_outlook() -> None:
+    model = _model(
+        _dep("a", blocked="Cluster halted."),
+        _dep("b", placed_ago_sec=10, last_startup_sec=100),
+    )
+    exc = cold_start_error(model, 15, " Retry in 15 seconds.")
+    assert not isinstance(exc, StartupBlocked)
+    assert "s until ready" in str(exc)
+    assert exc.retry_after_sec == 15
+
+
+def test_blocked_plus_idle_maintenance_fails_fast() -> None:
+    """The deployment under maintenance launches nothing, so nothing progresses."""
+    model = _model(
+        _dep("a", cluster_name="a", blocked="Cluster halted."),
+        _dep("b", cluster_name="b", maintenance_notice="PM today"),
+    )
+    exc = cold_start_error(model, 15, "")
+    assert isinstance(exc, StartupBlocked)
+    assert str(exc).endswith(" Cluster maintenance: b: PM today.")
+
+
+def test_pinned_blocked_deployment_fails_fast() -> None:
+    model = _model(
+        _dep("a", blocked="Cluster halted."),
+        _dep("b", placed_ago_sec=10, last_startup_sec=100),
+    )
+    assert isinstance(
+        cold_start_error(model, 15, "", deployment_name="a"), StartupBlocked
+    )
+
+
 # ── RouterConfigObserver._build_deployments ──────────────────────────
 
 
 def _pilot(
-    replicas: list[db.PilotReplica], last_startup_sec: float | None
+    replicas: list[db.PilotReplica],
+    last_startup_sec: float | None,
+    *,
+    desired_replicas: int = 0,
+    scaling_strategy: dict[str, Any] | None = {},  # noqa: B006 (never mutated)
+    consecutive_launch_failures: int = 0,
 ) -> db.PilotDeployment:
     return db.PilotDeployment(
+        desired_replicas=desired_replicas,
+        scaling_strategy=scaling_strategy,
+        consecutive_launch_failures=consecutive_launch_failures,
+        max_consecutive_launch_failures=3,
         name="c/pd",
         cluster_name="c",
         model_name="m",
@@ -185,8 +256,13 @@ def _pilot(
     )
 
 
-def _replica(state: ReplicaState, placed_at: datetime | None = None) -> db.PilotReplica:
+def _replica(
+    state: ReplicaState,
+    placed_at: datetime | None = None,
+    state_message: str = "Replica created.",
+) -> db.PilotReplica:
     return db.PilotReplica(
+        state_message=state_message,
         name=f"c/pd/replica/{state.value}",
         pilot_deployment_name="c/pd",
         state=state.value,
@@ -295,3 +371,67 @@ def test_launching_replica_is_incoming_in_maintenance() -> None:
     (cfg,) = RouterConfigObserver._build_deployments([dep], [], {"c": "PM today"})
     assert cfg.incoming is True
     assert cfg.earliest_placed_at == NOW
+
+
+# ── blocked ──────────────────────────────────────────────────────────
+
+
+def _blocked(
+    dep: db.PilotDeployment, notices: dict[str, str] | None = None
+) -> str | None:
+    (cfg,) = RouterConfigObserver._build_deployments([dep], [], notices or {})
+    return cfg.blocked
+
+
+def test_halted_deployment_is_blocked() -> None:
+    dep = _pilot([], None, desired_replicas=1, consecutive_launch_failures=4)
+    assert "halted after 4 consecutive failed launches" in (_blocked(dep) or "")
+
+
+def test_pending_replica_blocked_by_placement_reports_its_message() -> None:
+    halted = SUBMISSIONS_HALTED.format(n=3)
+    dep = _pilot([_replica(ReplicaState.pending, state_message=halted)], 10.0)
+    assert _blocked(dep) == halted
+    dep = _pilot([_replica(ReplicaState.pending, state_message=AT_CAPACITY)], 10.0)
+    assert _blocked(dep) == AT_CAPACITY
+
+
+def test_pending_replica_not_yet_evaluated_is_not_blocked() -> None:
+    assert _blocked(_pilot([_replica(ReplicaState.pending)], 10.0)) is None
+
+
+def test_placed_replica_is_not_blocked_even_if_another_is() -> None:
+    dep = _pilot(
+        [
+            _replica(ReplicaState.pending, state_message=AT_CAPACITY),
+            _replica(ReplicaState.placed, placed_at=NOW),
+        ],
+        10.0,
+    )
+    assert _blocked(dep) is None
+
+
+def test_manual_scaling_at_zero_is_blocked() -> None:
+    dep = _pilot([], None, scaling_strategy=None)
+    assert "Not configured to start on demand" in (_blocked(dep) or "")
+
+
+def test_autoscaled_idle_deployment_is_not_blocked() -> None:
+    assert _blocked(_pilot([], None)) is None
+
+
+def test_ready_replica_clears_blocked() -> None:
+    dep = _pilot(
+        [
+            _replica(ReplicaState.ready, placed_at=NOW),
+            _replica(ReplicaState.pending, state_message=AT_CAPACITY),
+        ],
+        10.0,
+        consecutive_launch_failures=4,
+    )
+    assert _blocked(dep) is None
+
+
+def test_maintenance_is_not_reported_as_blocked() -> None:
+    dep = _pilot([], None, scaling_strategy=None)
+    assert _blocked(dep, {"c": "PM today"}) is None

@@ -76,6 +76,14 @@ class ServiceUnavailable(FirstError):
     code: str = "service_unavailable"
 
 
+class StartupBlocked(ServiceUnavailable):
+    """Nothing serves the model and no deployment can auto-start a replica now
+    (halted, not autoscaled, cannot be placed). Reasons are listed in
+    `info["blocked_reasons"]`; retrying soon is pointless: no Retry-After."""
+
+    code: str = "startup_blocked"
+
+
 class BadGateway(FirstError):
     """A backend was tried and failed (5xx, connection error, invalid body)."""
 

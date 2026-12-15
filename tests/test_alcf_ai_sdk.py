@@ -18,10 +18,17 @@ from first_common.errors import (
     FirstError,
     NotFound,
     ServiceUnavailable,
+    StartupBlocked,
     TooManyRequests,
 )
 
-from .fixtures.alcf_ai import FakeGateway, cold_start_response, error_body, sse
+from .fixtures.alcf_ai import (
+    FakeGateway,
+    blocked_response,
+    cold_start_response,
+    error_body,
+    sse,
+)
 
 # --- raise_for_status -----------------------------------------------------------------
 
@@ -439,6 +446,25 @@ def test_warmup_treats_saturated_503_as_ready(
         503, content=error_body("service_unavailable", "Backend saturated.")
     )
     sdk_client.inference.warmup("openai/gpt-oss-120b", sleep=lambda _: None)
+
+
+def test_warmup_fails_fast_when_startup_blocked(
+    sdk_client: InferenceClient, gateway: FakeGateway
+) -> None:
+    attempts: list[int] = []
+
+    def chat(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return blocked_response()
+
+    gateway.routes["POST /api/federated/v1/chat/completions"] = chat
+    with pytest.raises(StartupBlocked, match="cannot start") as excinfo:
+        sdk_client.inference.warmup("openai/gpt-oss-120b", sleep=lambda _: None)
+    assert len(attempts) == 1
+    assert excinfo.value.retry_after_sec is None
+    assert excinfo.value.info["blocked_reasons"] == {
+        "c/x": "Pilot submissions are halted."
+    }
 
 
 def test_warmup_times_out(sdk_client: InferenceClient, gateway: FakeGateway) -> None:
