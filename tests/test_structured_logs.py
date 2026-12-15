@@ -12,7 +12,6 @@ import aiohttp
 import httpx
 import pytest
 from aiohttp import web
-from fastapi.dependencies.utils import get_flat_dependant
 from fastapi.routing import APIRoute
 from prometheus_client import REGISTRY
 
@@ -43,6 +42,7 @@ from first_gateway.services.usage import USAGE_PARSERS
 
 from .fixtures import backend
 from .fixtures.auth import INVALID_TOKEN, USER_TOKEN, auth_header
+from .fixtures.routes import dependency_calls, served_routes
 
 pytestmark = pytest.mark.usefixtures("stop_backends")
 
@@ -558,13 +558,10 @@ def test_inference_routes_match_body_logging_prefixes() -> None:
     """Every route using InferenceService must fall under a prefix whose request
     bodies get_auth_user logs; otherwise its bodies are silently not logged."""
     inference_paths = [
-        route.path
-        for route in app.routes
-        if isinstance(route, APIRoute)
-        and any(
-            dep.call is get_inference_service
-            for dep in get_flat_dependant(route.dependant).dependencies
-        )
+        r.path
+        for r in served_routes(app)
+        if isinstance(r.route, APIRoute)
+        and any(call is get_inference_service for call in dependency_calls(r.dependant))
     ]
     assert inference_paths
     # Built on the event loop: a sync dependency would cost a thread hop.

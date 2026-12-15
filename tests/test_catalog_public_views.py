@@ -244,7 +244,9 @@ def test_every_public_route_is_under_a_published_prefix() -> None:
     else (bare /health, the generated docs) is reachable on the host only."""
     from first_gateway.apiserver.api import app
 
-    paths = {getattr(r, "path", repr(r)) for r in app.routes}
+    from .fixtures.routes import served_routes
+
+    paths = {r.path for r in served_routes(app)}
     unpublished = {
         p for p in paths if not p.startswith((f"{API_PREFIX}/", f"{V1_COMPAT_PREFIX}/"))
     }

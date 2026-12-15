@@ -6,8 +6,42 @@ import yaml
 ROOT = Path(__file__).parents[1]
 
 
+class _ComposeLoader(yaml.SafeLoader):
+    """SafeLoader that reads Compose's merge tags (`!reset`, `!override`) as
+    the plain value they wrap."""
+
+
+def _construct_wrapped(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node)
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node)
+    assert isinstance(node, yaml.ScalarNode)
+    return loader.construct_scalar(node)
+
+
+for _tag in ("!reset", "!override"):
+    _ComposeLoader.add_constructor(_tag, _construct_wrapped)
+
+
 def _config(*parts: str) -> Any:
-    return yaml.safe_load((ROOT.joinpath(*parts)).read_text())
+    return yaml.load((ROOT.joinpath(*parts)).read_text(), Loader=_ComposeLoader)
+
+
+def test_prod_redis_is_unreachable_from_outside_its_container() -> None:
+    """Redis has no password: in prod, TCP listens on the container's own
+    loopback (for the healthcheck) and nothing is published."""
+    raw = (ROOT / "deploy" / "compose.prod.yaml").read_text()
+    assert "ports: !reset []" in raw
+    redis = _config("deploy", "compose.prod.yaml")["services"]["redis"]
+    command = redis["command"]
+    bind = command[command.index("--bind") + 1 : command.index("--protected-mode")]
+    assert bind == ["127.0.0.1", "-::1"]
+    assert command[command.index("--protected-mode") + 1] == "yes"
+    # Everything else matches the base command (which prod replaces whole).
+    base = _config("deploy", "compose.yaml")["services"]["redis"]["command"]
+    i = command.index("--bind")
+    assert command[:i] + command[i + 5 :] == base
 
 
 def test_prometheus_serves_https_with_tls13_minimum() -> None:

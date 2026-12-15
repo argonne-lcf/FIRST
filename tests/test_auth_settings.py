@@ -1,10 +1,12 @@
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from globus_sdk.token_storage import MemoryTokenStorage
 from pydantic import ValidationError
 
 from first_common.schema.resources.spec import AccessGroupSpec
-from first_gateway.settings import GlobusAuthSettings
+from first_gateway.settings import GlobusAuthSettings, Settings
 
 
 @pytest.mark.parametrize(
@@ -97,3 +99,14 @@ def test_known_idp_group_keys_are_accepted() -> None:
     data["authorized_groups_per_idp"] = {"anl.gov": ["group"]}
     settings = GlobusAuthSettings.model_validate(data)
     assert settings.authorized_groups_per_idp == {"anl.gov": ["group"]}
+
+
+def test_compute_client_keeps_tokens_in_memory() -> None:
+    """The controller's root filesystem is read-only: the Globus Compute app
+    must not try to write a token file under its home directory."""
+    globus = GlobusAuthSettings.model_validate(_globus_settings())
+    client = Settings._build_compute_client(SimpleNamespace(globus=globus))  # type: ignore[arg-type]
+    assert client is not None
+    assert client.app is not None
+    storage = client.app.token_storage
+    assert isinstance(getattr(storage, "token_storage", storage), MemoryTokenStorage)

@@ -21,7 +21,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/home/webportal/FIRSTv2
+WorkingDirectory=/home/webportal/FIRST
 User=webportal
 Group=webportal
 ExecStartPre=-/snap/bin/docker compose pull --quiet

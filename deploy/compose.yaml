@@ -46,12 +46,29 @@ services:
     # (deploy/nginx.conf, nginx.prod.conf.example). In prod, apply a new count
     # with `make prod-rollout`, which also picks the host ports and updates nginx.
     deploy:
-      replicas: 4
+      replicas: 4 # prod: compose.prod.yaml
+    # CPU priority when the VM is busy (cgroup v2 cpu.weight; no effect while
+    # cores are idle). Docker maps cpu_shares to a weight as
+    # 1 + (shares - 2) * 9999 / 262142: unset keeps 100 (the same as host
+    # services such as nginx and dockerd), 5120 gives ~196, 512 gives ~20.
+    # Note 1024 is NOT neutral: it lowers a container to 39.
+    #   hot path (gateway, redis)          5120: twice anything else
+    #   control plane (controller, pg)     unset
+    #   logs and metrics (vector,
+    #   prompt shippers, prometheus)       512: yield under load
+    # No `cpus` cap on the hot path: a cap stalls it even with cores free.
+    cpu_shares: 5120
     restart: unless-stopped
     # Longer than uvicorn's --timeout-graceful-shutdown (20s, deploy/Dockerfile).
     stop_grace_period: 30s
     # tini as PID 1: forwards signals to uvicorn and reaps zombies.
     init: true
+    # Runs as `app` (uid 900) with no capabilities and a read-only root: it
+    # writes only to the prompt-records volume (the overlays) and /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
     # The gateway's stdout is the structured usage log. Vector ships it from
     # these files (log-shipping/vector/v2.yaml), so they are json-file, and
     # their size is how long shipping may be down before lines are lost:
@@ -126,6 +143,11 @@ services:
         condition: service_started
     networks:
       - gateway
+    # As the gateway: no capabilities, read-only root, scratch space in /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", ".venv/bin/python -c \"import urllib.request; assert urllib.request.urlopen('http://localhost:9100/healthz').status == 200\"" ]
@@ -140,7 +162,11 @@ services:
         max-file: "3"
 
   postgres:
-    image: postgres:18@sha256:7157393f508fd8eb46119937fab39813783fe3e7d4c6316c45c12ce2ea25e61d
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    # Each gateway process may open 15 connections (pool_size 5 + overflow 10,
+    # settings.py), and a rollout runs the old and new replicas side by side:
+    # 4 + 6 replicas is 150, plus the controller. The default is 100.
+    command: ["postgres", "-c", "max_connections=200"]
     # Only POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD, set by the overlays.
     networks:
       - gateway
@@ -155,14 +181,15 @@ services:
     logging: *logging
 
   redis:
-    image: redis:8@sha256:344e3945a0b431c8ff1eecd58c5573538126bd756f02fc7e218ddf1fc2546366
+    image: redis:8.12.2@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030
     # Tuned for latency/throughput under concurrency. Data is persistent but
     # non-critical (no backups): light RDB only, no AOF.
     #
     # The gateway and controller connect over a Unix socket (FIRST_REDIS_URL in
     # .env.compose / .env.prod), which skips the TCP stack and the bridge hop on
     # every round trip. The TCP port stays for the healthcheck, redis-cli, and
-    # host-side tools and tests.
+    # host-side tools and tests in dev; prod binds it to the container's
+    # loopback and publishes nothing (compose.prod.yaml).
     #
     # Who can reach the socket: it is mode 660, owned by redis:redis (999:999),
     # in the `redis-socket` tmpfs whose root is 0750 999:999. Inside the stack,
@@ -194,6 +221,7 @@ services:
       - "128"
     networks:
       - gateway
+    cpu_shares: 5120 # hot path: every request's admission (see inference-gateway)
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "-u", "redis://127.0.0.1:6380", "ping"]
@@ -207,7 +235,7 @@ services:
     logging: *logging
 
   prometheus:
-    image: prom/prometheus:latest@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     # Finite footprint for a resource-constrained VM: retain ~2 weeks or 5GB,
     # whichever comes first. Admin API enabled so scripts/prom-snapshot.sh can
     # take offline snapshots, so it is published on loopback only. Analytics
@@ -224,9 +252,12 @@ services:
       - --storage.tsdb.retention.time=15d
       - --storage.tsdb.retention.size=30GB
       - --web.enable-admin-api
-      - --query.timeout=2m
-      - --query.max-concurrency=8
-      - --query.max-samples=20000000
+      # Worst case memory is about concurrency x max-samples x 16-100 bytes.
+      # A query over max-samples fails with an error; past max-concurrency
+      # queries wait their turn.
+      - --query.timeout=1m
+      - --query.max-concurrency=4
+      - --query.max-samples=10000000
     ports:
       - "127.0.0.1:9090:9090"
     networks:
@@ -234,6 +265,9 @@ services:
     read_only: true
     cap_drop: [ALL]
     mem_limit: ${PROMETHEUS_MEM_LIMIT:-4g}
+    # Admin-only queries: a ceiling, and low priority when the VM is busy.
+    cpus: 2.0
+    cpu_shares: 512
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ${FIRST_PROMETHEUS_SCRAPE_DIR:-./prometheus-scrape.d}:/etc/prometheus/scrape.d:ro
@@ -259,7 +293,7 @@ services:
 
   # Structured logs -> S3 and ClickHouse.
   vector:
-    image: timberio/vector:0.58.0-alpine@sha256:5dcf67db0ee378caa87f3395cb9484ebe3e97bb0334d119f2ac33116e00c5773
+    image: timberio/vector:0.63.0-alpine@sha256:de96ff111a4a060b655d75d0d2a3ced2e6d8c83399803b726e4800fc2a1dd343
     profiles: [log-shipping]
     command: ["--config", "/etc/log-shipping/vector/*.yaml"]
     env_file: &log-shipping-env
@@ -285,7 +319,11 @@ services:
       - /tmp
     cap_drop: [ALL]
     restart: unless-stopped
-    cpus: 1.0 # shares the VM with the gateway
+    # Shares the VM with the gateway: a ceiling, low priority when busy, and
+    # ~3x its peak memory (~250 MB under heavy load). Its buffers are on disk.
+    cpus: 1.0
+    cpu_shares: 512
+    mem_limit: 768m
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8686/health"]
       interval: 30s
@@ -296,7 +334,7 @@ services:
 
   # Large request/response bodies -> S3, then deleted here.
   prompt-shipper:
-    image: rclone/rclone:1.74.3@sha256:623378ad0ff3ebd5cebf77720843c0e02edfe46e2d5b5ac6bed54c6371780dfb
+    image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
     profiles: [log-shipping]
     user: "900:900" # `app`, the gateway user that owns the files
     entrypoint: ["/bin/sh", "/ship-prompts.sh"]
@@ -317,7 +355,11 @@ services:
       - gateway
     cap_drop: [ALL]
     restart: unless-stopped
-    cpus: 1.0 # shares the VM with the gateway
+    # Each cycle uploads in a burst of a few seconds at up to one core. Low
+    # priority lets that burst yield to the gateway; rclone peaks ~150 MB.
+    cpus: 1.0
+    cpu_shares: 512
+    mem_limit: 512m
     logging: *logging
 
 networks:

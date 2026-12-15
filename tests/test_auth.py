@@ -67,6 +67,27 @@ async def test_whoami_returns_identity_for_authenticated_users(
     assert resp.json()["username"] == username
 
 
+@pytest.mark.parametrize("path", ["/api/whoami", "/resource_server/whoami"])
+async def test_each_request_authenticates_independently(
+    client: httpx.AsyncClient, path: str
+) -> None:
+    """No identity carries over between requests. The test client shares one
+    lifespan state dict across requests, so per-request auth state kept there
+    would leak here."""
+    ok = await client.get(path, headers=auth_header(USER_TOKEN))
+    assert ok.status_code == 200
+    assert ok.json()["username"] == "user@anl.gov"
+
+    assert (
+        await client.get(path, headers=auth_header(INVALID_TOKEN))
+    ).status_code == 401
+    assert (await client.get(path)).status_code == 401
+
+    admin = await client.get(path, headers=auth_header(ADMIN_TOKEN))
+    assert admin.status_code == 200
+    assert admin.json()["username"] == "admin@anl.gov"
+
+
 async def test_clusters_rejects_missing_credentials(
     client: httpx.AsyncClient,
 ) -> None:
