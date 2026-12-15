@@ -67,6 +67,23 @@ def test_prometheus_publishes_on_loopback_only() -> None:
             assert port.startswith("127.0.0.1:"), (name, port)
 
 
+def test_minerva_login_gateways_bypass_socks_for_inference_workers() -> None:
+    gateway = _config("deploy", "compose.tunnel.yaml")["services"]["inference-gateway"]
+    environment = dict(entry.split("=", 1) for entry in gateway["environment"])
+    assert environment["ALL_PROXY"] == "socks5h://tunnel:1080"
+    assert environment["NO_PROXY"].split(",") == [
+        "localhost",
+        "127.0.0.1",
+        "controller-manager",
+        "inference-gateway",
+        "livetest-chaos",
+        "minerva-login-01.minerva.alcf.anl.gov",
+        "minerva-login-02.minerva.alcf.anl.gov",
+        "10.124.128.0/21",
+        "10.124.160.0/21",
+    ]
+
+
 def test_analytics_proxy_allowlists_reads() -> None:
     conf = (ROOT / "deploy" / "prometheus-analytics-proxy.conf").read_text()
     assert "proxy_ssl_verify on;" in conf
