@@ -257,7 +257,7 @@ async def proxy_unary(client: BackendClient, body: bytes):
 | No connection (`ClientConnectorError`, `ConnectionTimeoutError`, proxy errors) | Two more connect attempts on the same backend, then record the error and retry on another backend, ≤3 backends |
 | Waiting for a free pool slot | Should never happen, because if backend saturated, Admission Controller will not select the backend. Admission Controller selects the first available backend, or 503 + `Retry-After` if none. Bounded by the 10 s `connect` timeout |
 | 502/503/504 from NGINX, no bytes relayed to client | Retry on another node |
-| Read inactivity (`SocketTimeoutError`) on a task (`/tasks`) | **Do not retry.** The GPU likely did (or is doing) the work; retrying doubles cost and feeds overload |
+| Read inactivity (`SocketTimeoutError`) on a generic task endpoint | **Do not retry.** The GPU likely did (or is doing) the work; retrying doubles cost and feeds overload |
 | Read inactivity on other unary requests | Currently retried on another backend, like other transport errors |
 | Any error after first byte streamed to the client | **Never retry** — partial tokens already delivered; surface the error in-stream |
 

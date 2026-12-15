@@ -256,29 +256,27 @@ def test_streaming_error_raises_typed_error(
     assert status is not None and status.startup_eta_sec == 42
 
 
-def test_task_posts_generic_payload(
+def test_low_level_post_uses_fixed_protocol_path(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/promptable-segmentation"] = httpx.Response(
         200, json={"result": {"scores": [0.9]}}
     )
-    result = sdk_client.inference.task("facebook/sam3", "process", data_uri="x")
+    result = sdk_client.inference.post(
+        "promptable-segmentation", {"model": "facebook/sam3", "data_uri": "x"}
+    )
     assert result == {"result": {"scores": [0.9]}}
-    assert gateway.last_json == {
-        "model": "facebook/sam3",
-        "endpoint": "process",
-        "data_uri": "x",
-    }
+    assert gateway.last_json == {"model": "facebook/sam3", "data_uri": "x"}
 
 
-def test_sam3_wrapper_maps_to_task_and_decodes_labelmap(
+def test_sam3_wrapper_uses_fixed_protocol_and_decodes_labelmap(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
     import base64
     import gzip
 
     labelmap = base64.b64encode(gzip.compress(b"NUMPY-BYTES")).decode()
-    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/promptable-segmentation"] = httpx.Response(
         200,
         json={
             "result": {
@@ -294,14 +292,13 @@ def test_sam3_wrapper_maps_to_task_and_decodes_labelmap(
     assert result.num_objects == 1 and result.labelmap_bytes() == b"NUMPY-BYTES"
     assert gateway.last_json == {
         "model": "sam3",
-        "endpoint": "promptable-segmentation",
         "inference_type": "single-image",
         "data_uri": "/staging/u1/y.jpg",
         "single_image_prompt": "cat",
         "threshold": 0.3,
     }
 
-    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/promptable-segmentation"] = httpx.Response(
         200, json={"result_path": "/staging/out.results.tar"}
     )
     batch = sdk_client.sam3.submit_batch("/staging/in.tar", model="my/sam3")
@@ -310,17 +307,16 @@ def test_sam3_wrapper_maps_to_task_and_decodes_labelmap(
     assert gateway.last_json["inference_type"] == "batch"
 
 
-def test_dinov3_wrapper_maps_to_task(
+def test_dinov3_wrapper_uses_fixed_protocol(
     sdk_client: InferenceClient, gateway: FakeGateway
 ) -> None:
-    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/segmentation"] = httpx.Response(
         200, json={"mask_dir": "/staging/out/semantic_masks", "num_images": 3}
     )
     result = sdk_client.dinov3.submit("/staging/in", save_overlay=True, batch_size=8)
     assert result.mask_dir == "/staging/out/semantic_masks" and result.num_images == 3
     assert gateway.last_json == {
         "model": "dinov3",
-        "endpoint": "segmentation",
         "input_dir": "/staging/in",
         "save_overlay": True,
         "batch_size": 8,

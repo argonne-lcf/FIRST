@@ -1,6 +1,6 @@
 """
-SAM3 promptable segmentation, served as a task model through the gateway's
-generic ``tasks`` route.  Inference is synchronous: the result comes back in
+SAM3 promptable segmentation through FIRST's direct ``promptable-segmentation``
+endpoint. Inference is synchronous: the result comes back in
 the response.
 
 Inputs must already be in your staging area (see ``StagingAPI``): the server
@@ -78,13 +78,15 @@ class Sam3API:
         by ``StagingAPI.remote_path``; anything else is rejected by the server.
         Extra ``params`` pass through to the backend.
         """
-        body = self._client.inference.task(
-            model or self.model,
+        body = self._client.inference.post(
             ENDPOINT,
-            inference_type="single-image",
-            data_uri=image_uri,
-            single_image_prompt=prompt,
-            **params,
+            {
+                "model": model or self.model,
+                "inference_type": "single-image",
+                "data_uri": image_uri,
+                "single_image_prompt": prompt,
+                **params,
+            },
         )
         return Sam3ImageResult.model_validate(_unwrap(body))
 
@@ -100,11 +102,13 @@ class Sam3API:
         (``tar_path`` as returned by ``StagingAPI.remote_path``).  Returns
         where the results tar was written, beside the input.
         """
-        body = self._client.inference.task(
-            model or self.model,
+        body = self._client.inference.post(
             ENDPOINT,
-            inference_type="batch",
-            data_uri=tar_path,
-            **params,
+            {
+                "model": model or self.model,
+                "inference_type": "batch",
+                "data_uri": tar_path,
+                **params,
+            },
         )
         return Sam3BatchResult.model_validate(_unwrap(body))

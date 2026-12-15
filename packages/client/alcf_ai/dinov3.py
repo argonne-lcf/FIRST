@@ -1,6 +1,6 @@
 """
-DINOv3 semantic segmentation over a folder of images, served as a task model
-through the gateway's generic ``tasks`` route.
+DINOv3 semantic segmentation over a folder of images through FIRST's direct
+``segmentation`` endpoint.
 """
 
 from typing import TYPE_CHECKING, Any
@@ -60,8 +60,9 @@ class DINOv3API:
             "num_workers": num_workers,
         }
         params.update({k: v for k, v in options.items() if v is not None})
-        body = self._client.inference.task(
-            model or self.model, ENDPOINT, input_dir=input_dir, **params
+        body = self._client.inference.post(
+            ENDPOINT,
+            {"model": model or self.model, "input_dir": input_dir, **params},
         )
         result = body.get("result")
         return DINOv3Result.model_validate(result if isinstance(result, dict) else body)

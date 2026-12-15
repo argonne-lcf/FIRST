@@ -1,16 +1,20 @@
+"""Generic payload for endpoints without a dedicated FIRST integration."""
+
+from typing import ClassVar, Literal
+
 from pydantic import Field
 
 from first_common.schema.endpoints.base import BasePayload
 
 
-class GenericTaskPayload(BasePayload, dynamic_endpoint=True):
-    """
-    A non-LLM task proxied verbatim to the backend's `/v1/{endpoint}`.
+class GenericEndpointPayload(BasePayload, dynamic_endpoint=True):
+    """Pass backend-specific fields to a direct ``/v1/{endpoint}`` path.
 
-    The caller supplies the target `endpoint` in the body alongside `model` and
-    arbitrary extra fields (passed through untouched).  These requests are always
-    unary and estimated/actual tokens are always 0.  The caller's identity is sent
-    in the `UPSTREAM_USER_ID_HEADER` request header.
+    The URL, not the request body, supplies ``endpoint``. Each request returns
+    one JSON response, uses zero-token accounting by default, and is not
+    restarted after a read timeout because the backend may still be working.
     """
 
     endpoint: str = Field(..., min_length=1)  # type: ignore[misc]
+    retry_read_timeout: ClassVar[bool] = False
+    stream: Literal[False] | None = Field(default=None, exclude=True)

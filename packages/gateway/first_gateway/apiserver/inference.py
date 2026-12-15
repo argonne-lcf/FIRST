@@ -23,7 +23,6 @@ from first_common.schema.endpoints.base import (
     UPSTREAM_USER_ID_HEADER,
     BasePayload,
 )
-from first_common.schema.endpoints.generic import GenericTaskPayload
 from first_common.schema.endpoints.token_estimation import TokenEstimate
 from first_common.schema.structured_logs import InferenceLog, InferenceOutcome
 from first_common.schema.types import upstream_endpoint_path
@@ -501,7 +500,6 @@ class InferenceService:
         if parser:
             upstream_payload = parser.prepare_request(upstream_payload)
 
-        is_task = isinstance(payload, GenericTaskPayload)
         body = _encode_json(upstream_payload)
 
         t0 = time.perf_counter()
@@ -520,9 +518,9 @@ class InferenceService:
                     f"Request error contacting backend for model {model.name}.",
                     exc_info=True,
                 )
-                # A timed-out task may still be running: don't start it over
-                # elsewhere.
-                retryable = not (is_task and is_read_timeout(exc))
+                # The original backend may still be processing this request after a read
+                # timeout. Respect payloads that opt out of retries; don't start the job again.
+                retryable = payload.retry_read_timeout or not is_read_timeout(exc)
                 raise _transport_failure(exc, retryable=retryable)
 
             if status_code != 200:

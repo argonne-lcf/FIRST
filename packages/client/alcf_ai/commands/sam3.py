@@ -1,5 +1,5 @@
 """
-`alcf-ai sam3`: SAM3 promptable segmentation through the generic tasks route.
+`alcf-ai sam3`: SAM3 promptable segmentation through the direct promptable-segmentation endpoint.
 """
 
 import logging

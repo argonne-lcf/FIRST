@@ -443,7 +443,7 @@ def test_sam3_submit_image_cli(gateway: FakeGateway, tmp_path: Path) -> None:
     import base64
     import gzip
 
-    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/promptable-segmentation"] = httpx.Response(
         200,
         json={
             "input_image": "x.jpg",
@@ -468,7 +468,7 @@ def test_sam3_submit_image_cli(gateway: FakeGateway, tmp_path: Path) -> None:
     assert "1 object(s)" in out and "0.910" in out
     assert labels.read_bytes() == b"LABELS"
     assert json.loads(result_json.read_text())["scores"] == [0.91]
-    assert gateway.last_json["endpoint"] == "promptable-segmentation"
+    assert "endpoint" not in gateway.last_json
     assert gateway.last_json["data_uri"] == "file:///staging/u1/y.jpg"
 
 
@@ -477,7 +477,9 @@ def test_sam3_submit_image_cli_rejects_remote_uri(gateway: FakeGateway) -> None:
     result = runner.invoke(cli, ["sam3", "submit-image", "https://x/y.jpg", "cat"])
     assert result.exit_code != 0
     assert "remote URIs are not fetched" in result.output
-    assert not any(r.url.path.endswith("/tasks") for r in gateway.requests)
+    assert not any(
+        r.url.path.endswith("/promptable-segmentation") for r in gateway.requests
+    )
 
 
 def test_sam3_cli_has_no_weights_override() -> None:
@@ -522,7 +524,7 @@ def test_dinov3_submit_cli_stages_in_and_out(
             "principal": "u1",
         },
     )
-    gateway.routes["POST /api/federated/v1/tasks"] = httpx.Response(
+    gateway.routes["POST /api/federated/v1/segmentation"] = httpx.Response(
         200, json={"mask_dir": "/user-staging/u1/imgs-results/semantic_masks"}
     )
     transfers: list[dict[str, Any]] = []
@@ -550,7 +552,6 @@ def test_dinov3_submit_cli_stages_in_and_out(
     assert json.loads(out)["mask_dir"].endswith("semantic_masks")
     assert gateway.last_json == {
         "model": "dinov3",
-        "endpoint": "segmentation",
         "input_dir": "/eagle/IRIBeta/inference_data_staging/user-staging/u1/imgs",
         "save_overlay": True,
         "batch_size": 4,

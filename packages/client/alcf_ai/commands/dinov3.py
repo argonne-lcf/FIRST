@@ -1,5 +1,5 @@
 """
-`alcf-ai dinov3`: DINOv3 folder segmentation through the generic tasks route.
+`alcf-ai dinov3`: DINOv3 folder segmentation through the direct segmentation endpoint.
 """
 
 import logging

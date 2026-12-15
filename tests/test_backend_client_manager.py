@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from starlette.datastructures import Headers
 
 from first_common.schema.endpoints.base import SESSION_HEADER, UPSTREAM_USER_ID_HEADER
-from first_common.schema.endpoints.generic import GenericTaskPayload
+from first_common.schema.endpoints.generic import GenericEndpointPayload
 from first_common.schema.endpoints.llm import OpenAIChatCompletionsPayload
 from first_common.schema.endpoints.token_estimation import TokenEstimate
 from first_gateway.apiserver import backend_client_manager as bcm
@@ -267,7 +267,9 @@ async def test_stream_relays_backend_chunks(monkeypatch: pytest.MonkeyPatch) -> 
     settle.assert_awaited_once()
 
 
-async def test_task_sends_caller_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_segmentation_sends_caller_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen: list[tuple[str | None, bytes]] = []
 
     async def upstream(request: web.Request) -> web.StreamResponse:
@@ -278,7 +280,7 @@ async def test_task_sends_caller_identity(monkeypatch: pytest.MonkeyPatch) -> No
 
     model = _config("https://backend.example/v1").models[0]
     deployment = model.deployments[0]
-    payload = GenericTaskPayload(model="m", endpoint="segmentation", input_dir="/x")  # type: ignore[call-arg]
+    payload = GenericEndpointPayload(model="m", endpoint="segmentation", input_dir="/x")  # type: ignore[call-arg]
     client = await fake.serve_backend(upstream)
     await _service(monkeypatch)._handle_unary(
         client, payload, model, deployment, deployment.backends[0]
@@ -343,8 +345,10 @@ async def test_session_and_user_headers_are_forwarded(
 
     unary = OpenAIChatCompletionsPayload(model="m", messages=[])
     await service._handle_unary(client, unary, model, deployment, backend)
-    task = GenericTaskPayload(model="m", endpoint="segmentation", input_dir="/x")  # type: ignore[call-arg]
-    await service._handle_unary(client, task, model, deployment, backend)
+    segmentation = GenericEndpointPayload(
+        model="m", endpoint="segmentation", input_dir="/x"
+    )  # type: ignore[call-arg]
+    await service._handle_unary(client, segmentation, model, deployment, backend)
     stream = OpenAIChatCompletionsPayload(model="m", messages=[], stream=True)
     response = await service._handle_streaming(
         client, stream, model, deployment, backend
@@ -359,14 +363,16 @@ async def test_session_and_user_headers_are_forwarded(
     ]
 
 
-async def test_timed_out_task_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_timed_out_segmentation_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def upstream(request: web.Request) -> web.StreamResponse:
         await asyncio.sleep(1.0)
         return web.json_response({})
 
     model = _config("https://backend.example/v1").models[0]
     deployment = model.deployments[0]
-    payload = GenericTaskPayload(model="m", endpoint="segmentation")
+    payload = GenericEndpointPayload(model="m", endpoint="segmentation", input_dir="/x")  # type: ignore[call-arg]
     client = await fake.serve_backend(
         upstream, timeout=aiohttp.ClientTimeout(sock_read=0.05)
     )
