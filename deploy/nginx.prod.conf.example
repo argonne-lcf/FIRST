@@ -76,6 +76,10 @@ server {
     ssl_certificate     /etc/ssl/first/fullchain.pem;
     ssl_certificate_key /etc/ssl/first/privkey.pem;
     include snippets/ssl-params.conf;
+    # Server level only: a location with any add_header of its own stops
+    # inheriting these and the ones in ssl-params.conf (X-Frame-Options,
+    # X-Content-Type-Options, X-XSS-Protection).
+    add_header Strict-Transport-Security "max-age=31536000" always;
 
     # The file log is written in 64k batches (at most 5 s late), not with one
     # write() per request
@@ -144,8 +148,6 @@ server {
         proxy_ssl_protocols TLSv1.3;
         proxy_ssl_session_reuse on;
 
-        add_header Strict-Transport-Security "max-age=31536000" always;
-
         proxy_read_timeout 300s;
     }
 
@@ -166,8 +168,6 @@ server {
         # Lets the gateway report time queued before it (Server-Timing "queue")
         proxy_set_header X-Request-Start "t=$msec";
         proxy_redirect off;
-
-        add_header Strict-Transport-Security "max-age=31536000" always;
 
         # Stream SSE without buffering (preserves TTFT/ITL).
         proxy_buffering off;
