@@ -8,8 +8,8 @@ LLM endpoints (all support streaming via SSE):
     messages           Anthropic Messages
     embeddings         OpenAI Embeddings (unary)
 
-Non-LLM models are reached through the generic ``tasks`` route, where the
-request body names the backend ``endpoint`` to invoke.
+Non-LLM models use direct endpoint paths. Common protocols have typed payloads;
+other supported endpoints pass backend-specific fields through unchanged.
 
 Federated routes let the gateway pick a backend for the requested ``model``;
 deployment-scoped routes pin the request to one deployment.
@@ -223,15 +223,6 @@ class InferenceAPI:
     def embeddings(self, model: str, input: Any, **params: Any) -> dict[str, Any]:
         """OpenAI Embeddings."""
         return self.post("embeddings", {"model": model, "input": input, **params})
-
-    # --- Generic (non-LLM) tasks ------------------------------------------------
-
-    def task(self, model: str, endpoint: str, **params: Any) -> dict[str, Any]:
-        """
-        Invoke ``/v1/{endpoint}`` on a backend serving ``model``, passing
-        ``params`` through verbatim, and return the backend's JSON result.
-        """
-        return self.post("tasks", {"model": model, "endpoint": endpoint, **params})
 
     # --- Cold start -------------------------------------------------------------
 

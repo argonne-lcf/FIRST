@@ -41,6 +41,12 @@ class NotFound(FirstError):
     code: str = "not_found"
 
 
+class UnsupportedEndpoint(NotFound):
+    """The requested model does not declare the requested inference endpoint."""
+
+    code: str = "unsupported_endpoint"
+
+
 class ModelRetired(FirstError):
     """The model has been permanently removed from the service."""
 

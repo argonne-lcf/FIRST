@@ -6,18 +6,13 @@ import logging
 from typing import Any, Literal
 
 import sqlalchemy as sa
-from fastapi import APIRouter
+from fastapi import APIRouter, Path, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
 from first_common.errors import NotFound
 from first_common.schema.auth import UserAuthEvent
-from first_common.schema.endpoints.llm import (
-    AnthropicMessagesPayload,
-    OpenAIChatCompletionsPayload,
-    OpenAIEmbeddingsPayload,
-    OpenAIResponsesPayload,
-)
+from first_common.schema.endpoints.base import BasePayload
 from first_common.schema.endpoints.models import api_protocols
 from first_common.schema.endpoints.staging import StagingArea
 from first_common.schema.types import HealthCheckResult, PilotDeploymentState
@@ -38,6 +33,11 @@ from ..dependencies import (
     RouterConfigDep,
 )
 from ..inference import InferenceService, InferenceServiceDep
+from ..payloads import (
+    ENDPOINT_PATH_DESCRIPTION,
+    INFERENCE_OPENAPI_EXTRA,
+    request_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -338,10 +338,8 @@ async def _submit(
     cluster: str,
     framework: str,
     config: RouterConfig,
-    payload: OpenAIChatCompletionsPayload
-    | OpenAIResponsesPayload
-    | AnthropicMessagesPayload
-    | OpenAIEmbeddingsPayload,
+    payload: BasePayload,
+    endpoint: str,
 ) -> Response:
     model = config.models_by_name.get(payload.model) or config.models_by_alias.get(
         payload.model
@@ -355,7 +353,7 @@ async def _submit(
     deployment_name = _cluster_deployment(model, cluster)
     if deployment_name is not None:
         return await inference.submit_inference(
-            payload, deployment_name=deployment_name
+            payload, endpoint, deployment_name=deployment_name
         )
 
     # V1 pins by cluster: the model "was retired from this cluster" when one of
@@ -383,45 +381,18 @@ async def _submit(
     )
 
 
-@router.post("/{cluster}/{framework}/v1/chat/completions", response_model=None)
-async def chat_completions(
+@router.post(
+    "/{cluster}/{framework}/v1/{endpoint:path}",
+    response_model=None,
+    openapi_extra=INFERENCE_OPENAPI_EXTRA,
+)
+async def v1_inference(
     cluster: str,
     framework: str,  # path segment; irrelevant to routing in V2
+    request: Request,
     inference: InferenceServiceDep,
     config: RouterConfigDep,
-    payload: OpenAIChatCompletionsPayload,
+    endpoint: str = Path(description=ENDPOINT_PATH_DESCRIPTION),
 ) -> Response:
-    return await _submit(inference, cluster, framework, config, payload)
-
-
-@router.post("/{cluster}/{framework}/v1/responses", response_model=None)
-async def responses(
-    cluster: str,
-    framework: str,  # path segment; irrelevant to routing in V2
-    inference: InferenceServiceDep,
-    config: RouterConfigDep,
-    payload: OpenAIResponsesPayload,
-) -> Response:
-    return await _submit(inference, cluster, framework, config, payload)
-
-
-@router.post("/{cluster}/{framework}/v1/messages", response_model=None)
-async def messages(
-    cluster: str,
-    framework: str,  # path segment; irrelevant to routing in V2
-    inference: InferenceServiceDep,
-    config: RouterConfigDep,
-    payload: AnthropicMessagesPayload,
-) -> Response:
-    return await _submit(inference, cluster, framework, config, payload)
-
-
-@router.post("/{cluster}/{framework}/v1/embeddings", response_model=None)
-async def embeddings(
-    cluster: str,
-    framework: str,  # path segment; irrelevant to routing in V2
-    inference: InferenceServiceDep,
-    config: RouterConfigDep,
-    payload: OpenAIEmbeddingsPayload,
-) -> Response:
-    return await _submit(inference, cluster, framework, config, payload)
+    endpoint, payload = await request_payload(request, endpoint)
+    return await _submit(inference, cluster, framework, config, payload, endpoint)

@@ -13,9 +13,9 @@ from first_common.errors import (
     BadGateway,
     FirstError,
     GatewayTimeout,
-    InvalidSpecError,
     NotFound,
     ServiceUnavailable,
+    UnsupportedEndpoint,
 )
 from first_common.schema.endpoints.base import (
     SESSION_HEADER,
@@ -23,7 +23,6 @@ from first_common.schema.endpoints.base import (
     UPSTREAM_USER_ID_HEADER,
     BasePayload,
 )
-from first_common.schema.endpoints.generic import GenericTaskPayload
 from first_common.schema.endpoints.token_estimation import TokenEstimate
 from first_common.schema.structured_logs import InferenceLog, InferenceOutcome
 from first_common.schema.types import upstream_endpoint_path
@@ -85,7 +84,7 @@ _RETRYABLE_STATUS = (502, 503, 504)
 NO_USAGE_LOG_BYTES = 1 << 20  # ~5k chat tokens
 
 UpstreamHandler = Callable[
-    [BackendClient, BasePayload, ModelConfig, DeploymentConfig, BackendConfig],
+    [BackendClient, BasePayload, str, ModelConfig, DeploymentConfig, BackendConfig],
     Awaitable[Response],
 ]
 
@@ -163,7 +162,7 @@ class InferenceService:
             RouterConfigManager, state.router_config_manager
         ).current
 
-    def _resolve_model(self, payload: BasePayload) -> ModelConfig:
+    def _resolve_model(self, payload: BasePayload, endpoint: str) -> ModelConfig:
         """Look up, authorize, and endpoint-check the payload's model."""
         model = self.router_config.models_by_name.get(payload.model)
         if model is None:
@@ -176,21 +175,25 @@ class InferenceService:
         if model.retired:
             raise model_retired_error(model)
 
-        if payload.endpoint not in model.supported_endpoints:
-            raise InvalidSpecError(
-                f"Endpoint {payload.endpoint} not supported for {model.name}."
+        if endpoint not in model.supported_endpoints:
+            raise UnsupportedEndpoint(
+                f"Endpoint {endpoint} not supported for {model.name}."
             )
         return model
 
     async def submit_inference(
-        self, payload: BasePayload, deployment_name: str | None = None
+        self,
+        payload: BasePayload,
+        endpoint: str,
+        deployment_name: str | None = None,
     ) -> Response:
         """
-        Send the request to a backend, falling over to other backends on
-        retryable failures.
+        Send the request to `endpoint` (a normalized `supported_endpoints`
+        entry) on a backend, falling over to other backends on retryable
+        failures.
         """
 
-        model = self._resolve_model(payload)
+        model = self._resolve_model(payload, endpoint)
 
         # Only collect backend candidates that have a client ready
         backend_candidates = get_shuffled_backends(
@@ -244,7 +247,7 @@ class InferenceService:
             except FirstError as exc:
                 self.attempt = attempted + 1
                 self._emit_inference_log(
-                    payload,
+                    endpoint,
                     model,
                     deployment_name=deployment_name,
                     outcome="admission_rejected",
@@ -276,11 +279,13 @@ class InferenceService:
             self.attempt = attempted
             t0 = time.perf_counter()
             try:
-                return await handler(client, payload, model, deployment, backend)
+                return await handler(
+                    client, payload, endpoint, model, deployment, backend
+                )
             except _UpstreamFailure as exc:
                 await self._release_failed_backend(model, backend_id, deployment)
                 self._emit_inference_log(
-                    payload,
+                    endpoint,
                     model,
                     deployment,
                     backend,
@@ -305,7 +310,7 @@ class InferenceService:
                 await self._settle(model, backend_id, 0)
                 exc.headers[DEPLOYMENT_HEADER] = deployment.name
                 self._emit_inference_log(
-                    payload,
+                    endpoint,
                     model,
                     deployment,
                     backend,
@@ -321,7 +326,7 @@ class InferenceService:
                 # with its traceback (handle_uncaught_error).
                 await self._settle(model, backend_id, 0)
                 self._emit_inference_log(
-                    payload,
+                    endpoint,
                     model,
                     deployment,
                     backend,
@@ -408,7 +413,7 @@ class InferenceService:
 
     def _emit_inference_log(
         self,
-        payload: BasePayload,
+        endpoint: str,
         model: ModelConfig,
         deployment: DeploymentConfig | None = None,
         backend: BackendConfig | None = None,
@@ -431,7 +436,7 @@ class InferenceService:
         log = InferenceLog(
             request_id=self.request_id,
             user_id=self.user.id,
-            endpoint=payload.endpoint,
+            endpoint=endpoint,
             model=model.name,
             deployment=deployment_label,
             cluster=deployment.cluster_name if deployment else None,
@@ -487,28 +492,26 @@ class InferenceService:
         self,
         client: BackendClient,
         payload: BasePayload,
+        endpoint: str,
         model: ModelConfig,
         deployment: DeploymentConfig,
         backend: BackendConfig,
     ) -> Response:
         """POST to an inference backend."""
 
-        parser = USAGE_PARSERS.get(payload.endpoint)
+        parser = USAGE_PARSERS.get(endpoint)
 
-        upstream_payload = payload.model_dump(
-            exclude_unset=True, mode="json", exclude={"endpoint"}
-        )
+        upstream_payload = payload.model_dump(exclude_unset=True, mode="json")
         if parser:
             upstream_payload = parser.prepare_request(upstream_payload)
 
-        is_task = isinstance(payload, GenericTaskPayload)
         body = _encode_json(upstream_payload)
 
         t0 = time.perf_counter()
         with upstream_timer():
             try:
                 response = await client.post(
-                    upstream_endpoint_path(payload.endpoint),
+                    upstream_endpoint_path(endpoint),
                     body,
                     headers=self._upstream_headers(),
                 )
@@ -520,9 +523,9 @@ class InferenceService:
                     f"Request error contacting backend for model {model.name}.",
                     exc_info=True,
                 )
-                # A timed-out task may still be running: don't start it over
-                # elsewhere.
-                retryable = not (is_task and is_read_timeout(exc))
+                # A read timeout may leave the backend still processing: payloads
+                # with retry_read_timeout=False must not be restarted elsewhere.
+                retryable = payload.retry_read_timeout or not is_read_timeout(exc)
                 raise _transport_failure(exc, retryable=retryable)
 
             if status_code != 200:
@@ -543,7 +546,7 @@ class InferenceService:
 
         await self._settle(model, backend.id, usage.total_tokens or 0, learn_from=usage)
         self._emit_inference_log(
-            payload,
+            endpoint,
             model,
             deployment,
             backend,
@@ -564,17 +567,16 @@ class InferenceService:
         self,
         client: BackendClient,
         payload: BasePayload,
+        endpoint: str,
         model: ModelConfig,
         deployment: DeploymentConfig,
         backend: BackendConfig,
     ) -> StreamingResponse:
         """POST to an inference backend and relay the SSE stream to the caller."""
 
-        parser = USAGE_PARSERS.get(payload.endpoint)
+        parser = USAGE_PARSERS.get(endpoint)
 
-        upstream_payload = payload.model_dump(
-            exclude_unset=True, mode="json", exclude={"endpoint"}
-        )
+        upstream_payload = payload.model_dump(exclude_unset=True, mode="json")
         upstream_payload["stream"] = True
         if parser:
             upstream_payload = parser.prepare_request(upstream_payload)
@@ -586,7 +588,7 @@ class InferenceService:
         with upstream_timer():  # until the backend's response headers
             try:
                 response = await client.post(
-                    upstream_endpoint_path(payload.endpoint),
+                    upstream_endpoint_path(endpoint),
                     body,
                     headers=self._upstream_headers(),
                 )
@@ -655,7 +657,7 @@ class InferenceService:
                             logger.log(
                                 logging.ERROR if ended or broken else logging.WARNING,
                                 f"No token usage in a {len(content) / 2**20:.1f} "
-                                f"MB {payload.endpoint} stream from backend "
+                                f"MB {endpoint} stream from backend "
                                 f"{backend.id} for model {model.name} "
                                 f"({ending}); the usage scan took {scan_ms:.1f} ms.",
                             )
@@ -676,7 +678,7 @@ class InferenceService:
                         learn_from=None if broken else usage,
                     )
                     self._emit_inference_log(
-                        payload,
+                        endpoint,
                         model,
                         deployment,
                         backend,

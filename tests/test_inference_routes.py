@@ -1,6 +1,7 @@
 """
 Tests for the SDK-compatible GET /v1/models endpoints under the federated and
-deployment-scoped inference routes.
+deployment-scoped inference routes, and for how the inference POST routes
+reject endpoints a model does not support.
 """
 
 from __future__ import annotations
@@ -184,3 +185,51 @@ async def test_models_requires_auth(
 ) -> None:
     resp = await client.get("/api/federated/v1/models")
     assert resp.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("path", "model", "endpoint"),
+    [
+        # Typed and generic endpoints alike are checked against the model.
+        ("/api/federated/v1/embeddings", "open/model", "embeddings"),
+        ("/api/federated/v1/image/process", "open/model", "image/process"),
+        ("/api/deployments/dep-open/v1/image/process", "open/model", "image/process"),
+        # Surrounding slashes normalize before the model's endpoints are checked.
+        ("/api/federated/v1//messages/", "open/model", None),
+        ("/api/federated/v1//embeddings/", "open/model", "embeddings"),
+    ],
+)
+async def test_model_must_support_endpoint(
+    client: httpx.AsyncClient,
+    seeded_config: None,
+    path: str,
+    model: str,
+    endpoint: str | None,
+) -> None:
+    resp = await client.post(
+        path,
+        json={"model": model, "messages": [], "max_tokens": 1, "input": "x"},
+        headers=auth_header(USER_TOKEN),
+    )
+    if endpoint is None:
+        # Supported: past the endpoint check, admission finds no backend
+        # client (none run in tests).
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["error"]["info"]["reject_reason"] == "capacity:no_candidates"
+        return
+    assert resp.status_code == 404, resp.text
+    error = resp.json()["error"]
+    assert error["code"] == "unsupported_endpoint"
+    assert f"Endpoint {endpoint} not supported for {model}" in error["message"]
+
+
+async def test_invalid_endpoint_path_is_not_found(
+    client: httpx.AsyncClient, seeded_config: None
+) -> None:
+    resp = await client.post(
+        "/api/federated/v1/bad%20name",
+        json={"model": "open/model"},
+        headers=auth_header(USER_TOKEN),
+    )
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["error"]["code"] == "not_found"

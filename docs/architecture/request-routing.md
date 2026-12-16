@@ -41,12 +41,19 @@ the URL:
 ```
 
 
-Non-LLM modalities are exposed via explicit task namespaces:
+Non-LLM modalities use direct endpoint paths. Common protocols have their own
+payload schemas; other supported endpoints pass backend-specific fields through
+without a dedicated FIRST schema. The endpoint comes from the URL, not the
+request body:
 
 ```
-# Same scoping rules:
-/api/federated/v1/tasks    # {"model": ..., "endpoint": "sam3-segmentation", ...}
-/api/deployments/{slug}/v1/tasks
+# Same deployment-scoping rules as the LLM protocols:
+/api/federated/v1/promptable-segmentation    # {"model": "sam3", ...}
+/api/federated/v1/segmentation               # {"model": "dinov3", ...}
+/api/deployments/{slug}/v1/promptable-segmentation
+/api/deployments/{slug}/v1/segmentation
+/api/federated/v1/triton-rpc                    # {"model": "amsc-d3/...", ...}
+/api/deployments/{slug}/v1/triton-rpc
 ```
 
 Users can discover available resources via `/api/catalog/`:

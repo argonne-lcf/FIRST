@@ -111,8 +111,8 @@ endpoints (`alcf-ai models ls` lists them).  They read inputs from and write
 results to your data-staging area, so the CLI exposes them through
 model-specific commands that move the data for you: see
 [SAM3](#segment-images-with-sam3) and [DINOv3](#segment-images-with-dinov3)
-below.  To call another task model directly, use the SDK's
-`client.inference.task(...)` (see [SDK usage](#sdk-usage)).
+below. For direct SDK access, call a supported endpoint with
+`client.inference.post(...)` (see [SDK usage](#sdk-usage)).
 
 ### Data staging
 
@@ -376,8 +376,16 @@ client.deployment("sophia/openai/gpt-oss-120b").messages(
     "openai/gpt-oss-120b", [{"role": "user", "content": "Hi"}], max_tokens=64
 )
 
-# Non-LLM task (any fields pass through to the backend):
-result = client.inference.task("sam3", "promptable-segmentation", data_uri="...", inference_type="single-image")
+# Direct non-LLM request (backend-specific fields pass through):
+result = client.inference.post(
+    "promptable-segmentation",
+    {
+        "model": "sam3",
+        "inference_type": "single-image",
+        "data_uri": "...",
+        "single_image_prompt": "Baguette",
+    },
+)
 
 # Wait through a cold start, reporting the ETA:
 client.inference.warmup("openai/gpt-oss-120b", on_status=lambda s: print(s.eta_remaining_sec))
