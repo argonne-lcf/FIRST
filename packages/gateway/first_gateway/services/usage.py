@@ -2,6 +2,7 @@
 proxies:
 
     OpenAI Chat Completions   /v1/chat/completions   streaming + unary
+                              /v1/completions (legacy; same usage shape)
     OpenAI Responses API      /v1/responses          streaming + unary
     Anthropic Messages        /v1/messages           streaming + unary
 
@@ -206,6 +207,16 @@ class ChatCompletionsAdapter(BaseAdapter):
         return _from_chat(obj.get("usage")) if isinstance(obj, dict) else TokenUsage()
 
 
+class CompletionsAdapter(ChatCompletionsAdapter):
+    """Legacy OpenAI Completions (``/v1/completions``).
+
+    Same usage block as Chat Completions, and the same streaming contract: a
+    final ``choices == []`` usage chunk only with stream_options.include_usage
+    (OpenAI and vLLM both honor it here). Streamed chunks carry
+    ``choices[].text`` rather than ``delta``, but only ``usage`` is read.
+    """
+
+
 def _from_responses(u: Any) -> TokenUsage:
     if not isinstance(u, dict):
         return TokenUsage()
@@ -335,6 +346,7 @@ class EmbeddingsAdapter(BaseAdapter):
 
 USAGE_PARSERS: dict[str, BaseAdapter] = {
     "chat/completions": ChatCompletionsAdapter(),
+    "completions": CompletionsAdapter(),
     "responses": ResponsesAdapter(),
     "messages": AnthropicMessagesAdapter(),
     "embeddings": EmbeddingsAdapter(),

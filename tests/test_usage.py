@@ -290,3 +290,58 @@ def test_messages_stream_without_final_delta_has_no_total() -> None:
     usage = USAGE_PARSERS["messages"].parse_stream(*usage_events(raw))
     assert usage.input_tokens == 10
     assert usage.total_tokens is None
+
+
+# --------------------------------------------------------------------------
+# Legacy completions: chat usage shape, choices[].text chunks (vLLM wire shape)
+# --------------------------------------------------------------------------
+
+_COMPLETIONS_STREAM = (
+    b'data: {"id":"cmpl-1","object":"text_completion","created":1,"model":"m",'
+    b'"choices":[{"index":0,"text":"Hello","logprobs":null,"finish_reason":null}],'
+    b'"usage":null}\n\n'
+    b'data: {"id":"cmpl-1","object":"text_completion","created":1,"model":"m",'
+    b'"choices":[{"index":0,"text":" usage","logprobs":null,'
+    b'"finish_reason":"length"}],"usage":null}\n\n'
+    b'data: {"id":"cmpl-1","object":"text_completion","created":1,"model":"m",'
+    b'"choices":[],"usage":{"prompt_tokens":5,"total_tokens":7,'
+    b'"completion_tokens":2,"prompt_tokens_details":null}}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+def test_completions_unary_usage() -> None:
+    body = (
+        b'{"id":"cmpl-1","object":"text_completion","model":"m",'
+        b'"choices":[{"index":0,"text":"Hi","finish_reason":"length"}],'
+        b'"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7,'
+        b'"prompt_tokens_details":{"cached_tokens":4}}}'
+    )
+    usage = USAGE_PARSERS["completions"].parse_unary(body)
+    assert usage == TokenUsage(
+        input_tokens=5, output_tokens=2, cache_read_tokens=4, total_tokens=7
+    )
+
+
+def test_completions_stream_usage() -> None:
+    usage = USAGE_PARSERS["completions"].parse_stream(
+        *usage_events(_COMPLETIONS_STREAM)
+    )
+    assert usage == TokenUsage(input_tokens=5, output_tokens=2, total_tokens=7)
+
+
+def test_completions_stream_without_usage_chunk_has_no_total() -> None:
+    # Cut before the usage chunk: model text containing "usage" is not usage.
+    raw = _COMPLETIONS_STREAM[: _COMPLETIONS_STREAM.find(b'"choices":[]')]
+    usage = USAGE_PARSERS["completions"].parse_stream(*usage_events(raw))
+    assert usage.total_tokens is None
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_completions_prepare_request_requests_stream_usage(stream: bool) -> None:
+    payload = {"model": "m", "prompt": "x", "stream": stream}
+    out = USAGE_PARSERS["completions"].prepare_request(payload)
+    if stream:
+        assert out["stream_options"] == {"include_usage": True}
+    else:
+        assert "stream_options" not in out

@@ -35,6 +35,45 @@ class OpenAIChatCompletionsPayload(BasePayload):
         )
 
 
+# https://platform.openai.com/docs/api-reference/completions/create
+class OpenAICompletionsPayload(BasePayload):
+    prompt: str | list[str] | list[int] | list[list[int]]
+    stream: bool | None = Field(default=False)
+    # OpenAI and vLLM default to 16 when unset; left None here so the estimate
+    # falls back to the learned / default output estimate instead.
+    max_tokens: int | None = Field(default=None, ge=1)
+
+    def estimate_tokens(
+        self,
+        max_context: int | None,
+        *,
+        chars_per_token: float | None = None,
+        output_estimate: float | None = None,
+    ) -> TokenEstimate:
+        # Text prompts are scanned like message content; token-id prompts are
+        # counted directly (their repr says nothing about their length).
+        text: str | list[str] | None = None
+        token_ids = 0
+        prompt = self.prompt
+        if isinstance(prompt, str):
+            text = prompt
+        elif prompt and isinstance(prompt[0], int):
+            token_ids = len(prompt)
+        elif prompt and isinstance(prompt[0], list):
+            token_ids = sum(len(ids) for ids in prompt)
+        else:
+            text = prompt  # type: ignore[assignment]
+        return estimate_llm_tokens(
+            text,
+            tools=None,
+            max_context=max_context,
+            max_output=self.max_tokens,
+            chars_per_token=chars_per_token,
+            output_estimate=output_estimate,
+            pretokenized_tokens=token_ids,
+        )
+
+
 # https://platform.openai.com/docs/api-reference/responses/create
 class OpenAIResponsesPayload(BasePayload):
     input: Any

@@ -6,6 +6,7 @@ from .base import BasePayload
 from .llm import (
     AnthropicMessagesPayload,
     OpenAIChatCompletionsPayload,
+    OpenAICompletionsPayload,
     OpenAIEmbeddingsPayload,
     OpenAIResponsesPayload,
 )
@@ -13,6 +14,7 @@ from .llm import (
 # Endpoints not listed here are passed through as GenericEndpointPayload.
 PAYLOAD_SCHEMAS: Mapping[str, type[BasePayload]] = {
     "chat/completions": OpenAIChatCompletionsPayload,
+    "completions": OpenAICompletionsPayload,
     "responses": OpenAIResponsesPayload,
     "messages": AnthropicMessagesPayload,
     "embeddings": OpenAIEmbeddingsPayload,

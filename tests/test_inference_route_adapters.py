@@ -14,6 +14,7 @@ from first_common.schema.endpoints.generic import GenericEndpointPayload
 from first_common.schema.endpoints.llm import (
     AnthropicMessagesPayload,
     OpenAIChatCompletionsPayload,
+    OpenAICompletionsPayload,
     OpenAIEmbeddingsPayload,
     OpenAIResponsesPayload,
 )
@@ -25,6 +26,7 @@ from first_gateway.services.usage import USAGE_PARSERS
 
 _PROTOCOLS = (
     ("chat/completions", {"model": "m", "messages": []}, OpenAIChatCompletionsPayload),
+    ("completions", {"model": "m", "prompt": "hello"}, OpenAICompletionsPayload),
     ("responses", {"model": "m", "input": "hello"}, OpenAIResponsesPayload),
     (
         "messages",

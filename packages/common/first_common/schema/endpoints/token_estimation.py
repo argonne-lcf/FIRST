@@ -101,17 +101,23 @@ def estimate_llm_tokens(
     max_output: int | None,
     chars_per_token: float | None = None,
     output_estimate: float | None = None,
+    pretokenized_tokens: int = 0,
 ) -> TokenEstimate:
     """Build the full TokenEstimate for an LLM request in a single input scan.
 
     ``nodes`` are the message structures (messages, system, instructions...),
     ``tools`` the tool/function definitions.  The learned ``chars_per_token``
     and ``output_estimate`` override the static defaults when given.
+    ``pretokenized_tokens`` counts input the client sent as token ids: it is
+    added to the input estimate as is, and not to ``input_chars``.
     """
     cpt = chars_per_token or CHARS_PER_TOKEN
     message_chars, images = count_input(*nodes)
     tool_chars = count_tool_chars(tools)
-    input_tokens = max(1, int(message_chars / cpt) + images * IMAGE_TOKEN_ESTIMATE)
+    input_tokens = max(
+        1,
+        int(message_chars / cpt) + images * IMAGE_TOKEN_ESTIMATE + pretokenized_tokens,
+    )
     input_tokens += int(tool_chars / cpt)
     total = estimate_total_tokens(
         input_tokens,
