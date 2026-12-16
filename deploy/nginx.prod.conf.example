@@ -1,3 +1,10 @@
+# /etc/nginx/sites-available/first (symlinked from sites-enabled)
+#
+# On a new host, edit: set_real_ip_from (placeholders), server_name, and the
+# TLS certificate paths. Install: docs/deployment/docker.md, "Host nginx".
+
+# --- Upstreams ---------------------------------------------------------------
+
 # One server per gateway replica, listed in the included file, which
 # scripts/prod-rollout.sh rewrites to switch to new replicas.
 # least_conn picks, per request, the replica with the fewest in flight;
@@ -18,27 +25,6 @@ upstream app_server {
     keepalive_timeout 60s;
 }
 
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      "";
-}
-
-# The CELS front-end proxies forward requests to this host. The client address
-# is taken from X-Forwarded-For only when the request comes from one of these
-# proxies; otherwise $remote_addr stays the socket peer. Replace the
-# placeholders with the real front-end proxy ranges.
-set_real_ip_from <CELS-FRONT-END-PROXY-RANGE-1>;   # <-- placeholder
-set_real_ip_from <CELS-FRONT-END-PROXY-RANGE-2>;   # <-- placeholder
-real_ip_header X-Forwarded-For;
-
-# Rate limit keyed per client address (as resolved by real_ip above).
-limit_req_zone $binary_remote_addr zone=api_limit:10m rate=50r/s;
-limit_req_status 429;
-
-# Analytics Grafana (/dashboard/). Logins and dashboard loads only: much lower
-# than the API, but a dashboard fires one request per panel.
-limit_req_zone $binary_remote_addr zone=dashboard_limit:10m rate=20r/s;
-
 # Analytics Grafana on inference-olap-01, over verified TLS. Its server
 # certificate is signed by the FIRST-analytics CA: copy that CA's public
 # certificate (clickhouse/certs/ca.crt on the analytics VM) to the path below.
@@ -47,17 +33,87 @@ upstream analytics_grafana {
     keepalive 16;
 }
 
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      "";
+}
+
+# --- Client address and rate limits -----------------------------------------
+
+# The CELS front-end proxies forward requests to this host. The client address
+# is taken from X-Forwarded-For only when the request comes from one of these
+# proxies; otherwise $remote_addr stays the socket peer. Replace the
+# placeholders with the real front-end proxy addresses.
+set_real_ip_from <CELS-FRONT-END-PROXY-RANGE-1>;   # <-- placeholder
+set_real_ip_from <CELS-FRONT-END-PROXY-RANGE-2>;   # <-- placeholder
+real_ip_header X-Forwarded-For;
+
+# Rate limit keyed per client address (as resolved by real_ip above).
+limit_req_zone $binary_remote_addr zone=api_limit:10m rate=512r/s;
+limit_req_status 429;
+
+# Analytics Grafana (/dashboard/). Logins and dashboard loads only: much lower
+# than the API, but a dashboard fires one request per panel.
+limit_req_zone $binary_remote_addr zone=dashboard_limit:10m rate=20r/s;
+
 server {
-    listen 443 ssl;
-    http2 on;
+    # reuseport: the kernel spreads new connections over the workers. Nearly
+    # all traffic arrives over a few long-lived connections from the CELS
+    # proxies, which without it pile onto one or two workers.
+    listen 443 ssl reuseport;
+    listen [::]:443 ssl reuseport;
     server_name inference-api.alcf.anl.gov;
     client_max_body_size 20M;
+    # Keep request bodies up to this size in memory. Below it (the 16k
+    # default), most chat requests were written to a temporary file under
+    # /var/lib/nginx/body first, with a warning in error.log for each.
+    client_body_buffer_size 1m;
+    charset utf-8;
+    # No nginx version in error pages or the Server header.
+    server_tokens off;
 
+    # TLS 1.3 only (snippets/ssl-params.conf).
     ssl_certificate     /etc/ssl/first/fullchain.pem;
     ssl_certificate_key /etc/ssl/first/privkey.pem;
+    include snippets/ssl-params.conf;
+
+    # The file log is written in 64k batches (at most 5 s late), not with one
+    # write() per request
+    access_log /var/log/nginx/access.log combined buffer=64k flush=5s;
+    access_log syslog:server=unix:/dev/log,tag=Nginx_access,nohostname;
+    error_log /var/log/nginx/error.log warn;
+    error_log syslog:server=unix:/dev/log,tag=Nginx_error,nohostname;
+
+    # Maintenance switch: `touch /var/www/maintenance_on` answers every request
+    # with a JSON 503; remove the file to resume.
+    if (-f /var/www/maintenance_on) {
+        return 503;
+    }
+    error_page 503 @maintenance;
+    location @maintenance {
+        default_type application/json;
+        return 503 '{"detail": "Service is temporarily down for maintenance."}';
+    }
+
+    # nginx's own 429s (limit_req). The gateway's 429s pass through unchanged.
+    error_page 429 @rate_limit_error;
+    location @rate_limit_error {
+        default_type application/json;
+        return 429 '{"error": "Rate limit exceeded", "message": "Too many requests from your IP address. Please try again later.", "retry_after": "1 second"}';
+    }
 
     # No admin routes here: the admin API and the admin console are served only
     # by controller-manager on 127.0.0.1:9100. Do not proxy to that port.
+
+    location = / {
+        return 301 https://alcf.anl.gov;
+    }
+
+    # Anything not published below stays a 404 here: the gateway's bare /health,
+    # /docs and /openapi.json are for on-host use.
+    location / {
+        return 404;
+    }
 
     # Analytics Grafana. GF_SERVER_ROOT_URL is .../dashboard/, and the trailing
     # slash on proxy_pass strips the prefix (Grafana does not serve from a sub
@@ -88,22 +144,15 @@ server {
         proxy_ssl_protocols TLSv1.3;
         proxy_ssl_session_reuse on;
 
-        # Grafana sets X-Frame-Options and its other security headers itself.
         add_header Strict-Transport-Security "max-age=31536000" always;
 
         proxy_read_timeout 300s;
     }
 
-    # Anything not published below stays a 404 here: the gateway's bare /health,
-    # /docs and /openapi.json are for on-host use.
-    location / {
-        return 404;
-    }
-
     # The gateway's public prefixes: the V2 API, and the V1 compatibility shim.
     # No URI on proxy_pass, so the gateway sees the same path as the client.
     location ~ ^/(api|resource_server)/ {
-        limit_req zone=api_limit burst=50 nodelay;
+        limit_req zone=api_limit burst=512 nodelay;
 
         proxy_pass http://app_server;
         proxy_http_version 1.1;
@@ -118,11 +167,43 @@ server {
         proxy_set_header X-Request-Start "t=$msec";
         proxy_redirect off;
 
+        add_header Strict-Transport-Security "max-age=31536000" always;
+
         # Stream SSE without buffering (preserves TTFT/ITL).
         proxy_buffering off;
         gzip off;
 
-        proxy_connect_timeout 600s;
+        # The replicas are on loopback: a connect that takes longer means the
+        # replica is down, so fail over (max_fails) instead of waiting.
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 900s;
+        proxy_read_timeout 900s;
+        send_timeout 900s;
+    }
+}
+
+# On-host plain-HTTP access to the V2 replicas, e.g.
+# `alcf-ai --base-url http://localhost:8000/api models ls`. Loopback only.
+server {
+    listen 127.0.0.1:8000;
+    listen [::1]:8000;
+    server_name localhost;
+    client_body_buffer_size 1m;
+
+    location / {
+        proxy_pass http://app_server;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-Start "t=$msec";
+        proxy_redirect off;
+        proxy_buffering off;
+        gzip off;
+        proxy_connect_timeout 5s;
         proxy_send_timeout 900s;
         proxy_read_timeout 900s;
         send_timeout 900s;

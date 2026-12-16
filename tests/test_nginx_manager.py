@@ -109,18 +109,20 @@ def _block(rendered: str, header: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("filename", "body_size", "gateway_location"),
+    ("filename", "body_size", "gateway_location", "connect_timeout"),
     [
-        ("nginx.conf", "16m", "location /"),
+        ("nginx.conf", "16m", "location /", "600"),
         (
             "nginx.prod.conf.example",
             "20M",
             "location ~ ^/(api|resource_server)/",
+            # Loopback replicas: a slow connect is a dead replica, fail over.
+            "5",
         ),
     ],
 )
 def test_gateway_frontdoor_templates_allow_large_silent_prefill(
-    filename: str, body_size: str, gateway_location: str
+    filename: str, body_size: str, gateway_location: str, connect_timeout: str
 ) -> None:
     config = (Path(__file__).resolve().parents[1] / "deploy" / filename).read_text()
     server_preamble = re.split(r"(?m)^server \{", config, maxsplit=1)[1].split(
@@ -130,7 +132,7 @@ def test_gateway_frontdoor_templates_allow_large_silent_prefill(
     proxy = _block(config, gateway_location)
     for name in ("proxy_read_timeout", "proxy_send_timeout", "send_timeout"):
         assert re.findall(rf"\b{name}\s+(\d+)s;", proxy) == ["900"]
-    assert re.findall(r"proxy_connect_timeout\s+(\d+)s;", proxy) == ["600"]
+    assert re.findall(r"proxy_connect_timeout\s+(\d+)s;", proxy) == [connect_timeout]
     assert "proxy_buffering off;" in proxy
 
 
@@ -423,3 +425,40 @@ def test_cert_expiry_check_rejects_cert_expiring_before_walltime() -> None:
     crt, _ = _self_signed(NOW + timedelta(minutes=59))
     with pytest.raises(RuntimeError, match="expires at .* before the end"):
         check_server_cert_expiry(crt, walltime_min=60, now=NOW)
+
+
+def test_prod_frontdoor_hides_version_and_sends_hsts() -> None:
+    config = (
+        Path(__file__).resolve().parents[1] / "deploy" / "nginx.prod.conf.example"
+    ).read_text()
+    server_preamble = re.split(r"(?m)^server \{", config, maxsplit=1)[1].split(
+        "location", 1
+    )[0]
+    assert "server_tokens off;" in server_preamble
+    api = _block(config, "location ~ ^/(api|resource_server)/")
+    assert 'add_header Strict-Transport-Security "max-age=31536000" always;' in api
+
+
+def test_prod_frontdoor_keeps_only_sophia_on_v1() -> None:
+    config = (
+        Path(__file__).resolve().parents[1] / "deploy" / "nginx.prod.conf.example"
+    ).read_text()
+    # nginx takes the first matching regex location, so the V1 carve-out must
+    # come before the V2 catch-all for /resource_server/.
+    v1 = config.index("location ~ ^/resource_server/(sophia/|list-endpoints/?$)")
+    v2 = config.index("location ~ ^/(api|resource_server)/")
+    assert v1 < v2
+    assert re.findall(r"proxy_pass http://v1_gateway;", config) == [
+        "proxy_pass http://v1_gateway;"
+    ]
+    # Chat bodies stay in memory instead of a temp file per request.
+    assert "client_body_buffer_size 1m;" in config
+
+
+def test_prod_host_nginx_buffers_file_logs() -> None:
+    deploy = Path(__file__).resolve().parents[1] / "deploy"
+    for path in (deploy / "host" / "nginx.conf", deploy / "nginx.prod.conf.example"):
+        for line in re.findall(
+            r"(?m)^\s*access_log /var/log/nginx/.*;$", path.read_text()
+        ):
+            assert "buffer=64k flush=5s" in line, (path, line)

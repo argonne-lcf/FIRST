@@ -14,6 +14,7 @@ the differences for each environment. The base file never runs alone.
 | `deploy/Dockerfile.tunnel` | Tiny image (openssh) for the SOCKS tunnel container. |
 | `deploy/nginx.conf` | **Dev** reverse-proxy config; publishes the apiserver on `:8000`. |
 | `deploy/nginx.prod.conf.example` | Template for the **host** nginx in prod (TLS, proxy to the loopback ports). |
+| `deploy/host/nginx.conf` | The prod host's global `/etc/nginx/nginx.conf` (workers, buffered logs). |
 | `deploy/first.service.example` | Template systemd unit to run the prod stack on boot. |
 | `deploy/prometheus.yml` | Prometheus scrape config (controller-manager + discovered backends). |
 | `deploy/prometheus-web.yml` | TLS 1.3 configuration for Prometheus's HTTPS API/UI. |
@@ -85,8 +86,10 @@ flowchart TB
   access. Healthcheck gates the apiserver/controller startup.
 - **redis:8** — control-plane state / coordination. The gateway and controller
   connect over a Unix socket in the shared `redis-socket` tmpfs volume (mode 660,
-  gid 999 via `group_add`); TCP stays published on `127.0.0.1:6380` for host
-  tools and tests. Tuned for
+  gid 999 via `group_add`). In dev, TCP is also published on `127.0.0.1:6380`
+  for host tools and tests. In prod, Redis (which has no password) listens on
+  TCP only on its own container's loopback, for the healthcheck: no other
+  container and no host account can reach it. Use `make redis-shell`. Tuned for
   latency and throughput over durability (light RDB, no AOF); data is persistent
   but expendable and **not** backed up.
 - **prometheus** — scrapes the controller-manager and the pilot backends it
@@ -223,7 +226,10 @@ Each service reads only the secrets it needs. Above all, the internet-facing
 the Globus Compute client and the Keycloak impersonation clients live only in
 `controller-manager`. A compromised gateway yields data-plane access only (the
 read-only `first-router` pilot identity, static backend API keys, user-token
-introspection).
+introspection) and can only read the database: it connects as
+`first_apiserver` (SELECT only), the controller as `first_controller` (rows
+only, no DDL), and only migrations use the owner. See
+[Database roles](database.md#database-roles).
 
 Copy each example to its secret file and fill it in:
 
@@ -232,12 +238,14 @@ Copy each example to its secret file and fill it in:
 | `.env.secret.gateway` | `.env.gateway.example` | `inference-gateway` | Globus resource-server app, data-staging client, static backend API keys, `FIRST_DB_URL` |
 | `.env.secret.controller` | `.env.controller.example` | `controller-manager` | Globus resource-server app (control-server admin API), Globus Compute client, Keycloak impersonation clients, Slack token, static backend API keys (health checks), `FIRST_DB_URL` |
 | `.env.secret.postgres` | `.env.postgres.example` | `postgres` (prod) | `POSTGRES_PASSWORD` |
+| `.env.secret.migration` | `.env.migration.example` | `make migrate`, `make db-roles`, `make prod-rollout` (prod) | the owner's `FIRST_DB_URL` |
 | `.env.secret.log-shipping` | `.env.log-shipping.example` | `vector`, `prompt-shipper*` | see [Log Shipping](log-shipping.md) |
 
 `postgres` gets nothing but `POSTGRES_DB`/`POSTGRES_USER` (set in the overlay)
 and `POSTGRES_PASSWORD` (prod: `.env.secret.postgres`; dev: a throwaway value
 in `compose.dev.yaml`). The dev `migration` service reads only `.env.compose`,
-for `FIRST_DB_URL`. Prometheus, Redis, nginx and the tunnel get no secrets file.
+for the owner's `FIRST_DB_URL`, and sets the dev role passwords from
+`compose.dev.yaml`. Prometheus, Redis, nginx and the tunnel get no secrets file.
 
 The gateway fails closed to keep it that way: it refuses to start if it is
 configured with `FIRST_GLOBUS__COMPUTE_CLIENT_SECRET` or any
@@ -338,9 +346,13 @@ delete them).
 ```bash
 # 1. Write the per-service secret files from their examples (see
 #    "Secrets are scoped per service" above):
-#      .env.secret.gateway, .env.secret.controller, .env.secret.postgres
-#    FIRST_DB_URL (gateway and controller) carries POSTGRES_PASSWORD:
-#      FIRST_DB_URL=postgresql+psycopg://first_gateway:...@postgres:5432/first_gateway
+#      .env.secret.gateway, .env.secret.controller, .env.secret.postgres,
+#      .env.secret.migration
+#    .env.secret.migration's FIRST_DB_URL is the owner and carries
+#    POSTGRES_PASSWORD. The gateway and controller connect as their own roles,
+#    with passwords you choose (database.md, "Database roles"):
+#      FIRST_DB_URL=postgresql+psycopg://first_apiserver:...@postgres:5432/first_gateway
+#      FIRST_DB_URL=postgresql+psycopg://first_controller:...@postgres:5432/first_gateway
 #    Copy the prod ca.crt, client cert pairs, and first-prometheus HTTPS pair
 #    (issued offline, see packages/certmanager.md) into pki/.
 
@@ -353,7 +365,8 @@ make prod-init
 # 4. Apply migrations and bring up the stack:
 docker compose up -d postgres redis
 docker compose build
-make migrate
+make migrate      # creates the roles, among the rest
+make db-roles     # gives them the passwords from the secret files
 docker compose up -d
 
 # 5. Configure the HOST nginx (see below).
@@ -421,7 +434,7 @@ done | sudo tee /etc/nginx/first-gateway-servers.conf
 sudo nginx -t && sudo systemctl reload nginx
 
 # 3. The helper. If you can't read the checkout, let the service user print it:
-sudo -u webportal cat /home/webportal/FIRSTv2/scripts/first-nginx-switch > /tmp/first-nginx-switch
+sudo -u webportal cat /home/webportal/FIRST/scripts/first-nginx-switch > /tmp/first-nginx-switch
 less /tmp/first-nginx-switch   # it will run as root: read it first
 sudo install -o root -g root -m 755 /tmp/first-nginx-switch /usr/local/sbin/first-nginx-switch
 
@@ -522,10 +535,19 @@ setup](#rolling-out-the-gateway)), takes the client address from
 rate-limits per client address rather than per token:
 
 ```bash
-sudo cp deploy/nginx.prod.conf.example /etc/nginx/conf.d/first.conf
-# edit server_name and TLS cert paths
+sudo cp deploy/host/nginx.conf /etc/nginx/nginx.conf    # global: workers, log buffering
+sudo cp deploy/nginx.prod.conf.example /etc/nginx/sites-available/first
+# edit set_real_ip_from, server_name and the TLS cert paths
+sudo ln -sfn ../sites-available/first /etc/nginx/sites-enabled/first
+sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t && sudo systemctl reload nginx
 ```
+
+Both files target the prod VM's nginx 1.18. The site sends `/api/` and
+`/resource_server/` to the V2 replicas, except a marked **V1 TRANSITION** block
+that keeps `/resource_server/sophia/` and `/resource_server/list-endpoints` on
+the V1 gateway until Sophia runs on V2 pilots. At V1 retirement, delete that
+block and `upstream v1_gateway`.
 
 Host nginx serves only the user-facing API. The admin console and admin API
 stay on `127.0.0.1:9100` (see [Components](#components)); never add a
@@ -587,6 +609,66 @@ read-only directory per filesystem to watch, under `/run/disk-watch/<label>`:
 
 Both exist without any setup step, on the VMs and on a laptop. To watch
 another filesystem, mount an empty directory from it the same way.
+
+### Keeping images patched
+
+Every image is pinned to a version tag and digest, so nothing changes until we
+change it. That includes security fixes. The gateway image adds Debian's
+updates on top of its pinned base (`apt-get upgrade` in `deploy/Dockerfile`), but
+Docker caches that layer from the first build on this host. Three routines keep
+the stack current:
+
+**Rebuild without the cache**: monthly, and whenever a scan shows a fixable
+HIGH or CRITICAL in the gateway image:
+
+```bash
+docker compose build --no-cache inference-gateway controller-manager
+make prod-rollout                                  # gateway replicas (reuses the fresh build)
+docker compose up -d --no-deps controller-manager  # brief controller downtime
+```
+
+**Refresh the pins**: monthly, alongside. For each `FROM` and `image:` in
+`deploy/` (and the service images in `.github/workflows/ci.yml`), take the
+newest *version* tag (never `latest` or a bare major) whose current build was
+pushed more than 48 hours ago (the tag's "last pushed" on Docker Hub), and pin
+its digest:
+
+```bash
+docker buildx imagetools inspect postgres:18.7 --format '{{.Manifest.Digest}}'
+# -> image: postgres:18.7@sha256:...
+```
+
+Read the release notes for a new minor version (Vector config, Prometheus
+flags, nginx directives), run `make test`, and start the changed service
+locally. A pulled service picks up its new pin only when recreated, and
+`first.service` never recreates anything: run
+`docker compose up -d --no-deps <service>` for each one (brief downtime;
+Vector resumes from its checkpoint). Gateway and controller pins (`FROM` in
+`deploy/Dockerfile`) roll out as above.
+
+**Scan after every build, and weekly**: new CVEs are published against
+images that have not changed. With Trivy from its own pinned image (nothing to
+install), against every image the stack uses:
+
+```bash
+mkdir -p ~/.cache/trivy-scan
+for image in $(docker compose config --images | sort -u); do
+  docker save "$image" -o ~/.cache/trivy-scan/image.tar
+  echo "== $image"
+  docker run --rm -v ~/.cache/trivy-scan:/scan \
+    aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+    image --quiet --input /scan/image.tar --cache-dir /scan/cache \
+      --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL
+done
+rm -f ~/.cache/trivy-scan/image.tar
+```
+
+`--ignore-unfixed` lists only what an update can fix. For the gateway image
+that means a no-cache rebuild. For a pulled image it means a newer pin, if
+upstream has published one; otherwise wait for it. Check whether a finding is
+reachable before acting on it: a Go stdlib CVE in `postgres`'s `gosu` binary, for
+example, is in a program that only drops privileges at startup. Bump Trivy's own
+pin with the others.
 
 ## Backups
 

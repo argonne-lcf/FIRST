@@ -234,7 +234,10 @@ undo() {
 
 migrate_if_needed() {
 	local alembic answer
-	alembic=(docker compose run --rm -T --no-deps "$SERVICE" .venv/bin/alembic
+	# As the database owner (.env.secret.migration): the gateway's own role
+	# may only read.
+	alembic=(./scripts/db-as-owner.sh docker compose run --rm -T --no-deps
+		-e FIRST_DB_URL "$SERVICE" .venv/bin/alembic
 		-c packages/gateway/first_gateway/database/alembic.ini)
 	"${alembic[@]}" current --check-heads </dev/null && return
 	echo
@@ -253,6 +256,7 @@ migrate_if_needed() {
 exec 9<"$0"
 flock -n 9 || die "another rollout is running"
 [[ -f .env && -f $SERVERS_FILE ]] || die "needs .env and $SERVERS_FILE (see docs/deployment/docker.md)"
+[[ -f .env.secret.migration ]] || die "needs .env.secret.migration, the database owner's URL for migrations (see docs/deployment/database.md)"
 cmp -s scripts/first-nginx-switch "$NGINX_SWITCH" ||
 	die "$NGINX_SWITCH is missing or out of date; reinstall it (see docs/deployment/docker.md)"
 old=$(serving_range)

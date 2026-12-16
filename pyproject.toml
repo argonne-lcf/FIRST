@@ -1,3 +1,12 @@
+[tool.uv]
+# FastAPI 0.145+ about doubles the per-request cost of routing and dependency
+# resolution (measured 2026-12-15: ~19 us -> ~40-48 us per request, from
+# per-request dependency cache keys and callable checks). Each gateway replica
+# is one event loop, so that is throughput lost for nothing: FastAPI's own
+# releases fixed no advisory. Security fixes come from Starlette and the other
+# libraries, which 0.136 accepts. Re-measure before lifting this.
+constraint-dependencies = ["fastapi<0.137"]
+
 [tool.uv.workspace]
 members = [
     "packages/client",

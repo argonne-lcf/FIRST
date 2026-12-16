@@ -4,10 +4,17 @@
 # Adds the local nginx front-end, auto-running migrations, dev data volumes, and
 # the dev-specific env (.env.compose: dev DB URL and service URLs). Secrets come
 # from the per-service files named in compose.yaml, as in prod.
+#
+# As in prod, the apiserver and controller connect as their own database roles
+# (SELECT only, and rows only; the app database roles migration). `migration`
+# runs as the owner (.env.compose) and sets these dev passwords.
+
+x-apiserver-db-url: &apiserver-db-url postgresql+psycopg://first_apiserver:apiserver-dev@postgres:5432/first_gateway_dev
+x-controller-db-url: &controller-db-url postgresql+psycopg://first_controller:controller-dev@postgres:5432/first_gateway_dev
 
 services:
   nginx:
-    image: nginx:latest@sha256:8541484afbc9c8a5a8a99b379568ebbc957f658583ec9448fc43104229c03cf8
+    image: nginx:1.30.8@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -23,11 +30,21 @@ services:
     env_file: &dev-env
       - path: ../.env.compose # dev DB name / credentials / service URLs
         required: true
+    environment:
+      FIRST_DB_URL: *apiserver-db-url
+    depends_on:
+      migration:
+        condition: service_completed_successfully
     volumes:
       - prompt-records-dev:/app/prompt-records
 
   controller-manager:
     env_file: *dev-env
+    environment:
+      FIRST_DB_URL: *controller-db-url
+    depends_on:
+      migration:
+        condition: service_completed_successfully
 
   postgres:
     environment:
@@ -59,14 +76,23 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    # Alembic needs only FIRST_DB_URL (dev credentials, in .env.compose).
+    # Alembic needs only FIRST_DB_URL (the owner, in .env.compose); the role
+    # URLs give the roles their dev passwords.
     env_file: *dev-env
+    environment:
+      FIRST_APISERVER_DB_URL: *apiserver-db-url
+      FIRST_CONTROLLER_DB_URL: *controller-db-url
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: .venv/bin/alembic -c packages/gateway/first_gateway/database/alembic.ini upgrade head
+    command:
+      - sh
+      - -c
+      - >-
+        .venv/bin/alembic -c packages/gateway/first_gateway/database/alembic.ini upgrade head &&
+        .venv/bin/python -m first_gateway.database.roles
     networks:
       - gateway
 

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import AsyncGenerator, Self
 
 from globus_compute_sdk import Client as ComputeClient
-from globus_sdk import ClientApp, ConfidentialAppAuthClient
+from globus_sdk import ClientApp, ConfidentialAppAuthClient, GlobusAppConfig
 from httpx import AsyncClient, Timeout
 from pydantic import (
     BaseModel,
@@ -253,6 +253,10 @@ class Settings(BaseSettings):
             app=ClientApp(
                 client_id=self.globus.compute_client_id,
                 client_secret=secret.get_secret_value(),
+                # Not the default JSON file under ~/.globus: the container's
+                # root is read-only, and a client-credentials app can always
+                # get new tokens, so none are written to disk.
+                config=GlobusAppConfig(token_storage="memory"),
             ),
             do_version_check=False,
         )

@@ -13,6 +13,10 @@
 
 services:
   inference-gateway:
+    # Prod has 12 cores; under heavy load 4 replicas ran at ~85% of a core
+    # each. Apply a change here with `make prod-rollout`.
+    deploy:
+      replicas: 6
     env_file: &prod-env
       - path: ../.env.prod
         required: true
@@ -22,7 +26,7 @@ services:
     # the host nginx. Don't change it by hand. The default only matters before
     # the first rollout.
     ports:
-      - "127.0.0.1:${GATEWAY_PORTS:-7001-7004}:7000"
+      - "127.0.0.1:${GATEWAY_PORTS:-7001-7006}:7000"
     volumes:
       - prompt_records_prod:/app/prompt-records
 
@@ -40,6 +44,44 @@ services:
       - postgres_data_prod:/var/lib/postgresql
 
   redis:
+    # No Redis over the network in prod: the gateway and controller use the Unix
+    # socket (see compose.yaml), as does `make redis-shell`. TCP listens on the
+    # container's own loopback only, for the healthcheck, and is not published.
+    # Redis has no password, so this is what keeps the other containers on the
+    # `gateway` network (and every account on the host) out of it.
+    # protected-mode: the image builds Redis with it off; on, it also refuses
+    # any non-loopback TCP client of a passwordless server.
+    # Compose replaces `command` whole: keep the rest in step with compose.yaml.
+    command:
+      - redis-server
+      - --port
+      - "6380"
+      - --bind
+      - 127.0.0.1
+      - -::1
+      - --protected-mode
+      - "yes"
+      - --unixsocket
+      - /run/redis/redis.sock
+      - --unixsocketperm
+      - "660"
+      - --appendonly
+      - "no"
+      - --save
+      - "900 1"
+      - --io-threads
+      - "2"
+      - --tcp-backlog
+      - "511"
+      - --maxmemory-policy
+      - noeviction
+      - --latency-monitor-threshold
+      - "10"
+      - --slowlog-log-slower-than
+      - "10000"
+      - --slowlog-max-len
+      - "128"
+    ports: !reset []
     volumes:
       - redis_data_prod:/data
 

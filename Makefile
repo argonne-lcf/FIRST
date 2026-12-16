@@ -131,9 +131,18 @@ prod-rollout-finish:
 prod-down:
 	$(PROD_COMPOSE) docker compose down
 
+# Migrations run as the database owner (.env.secret.migration), in the gateway
+# image; the services connect as their own roles (docs/deployment/database.md).
 migrate:
-	docker compose run --rm inference-gateway \
+	./scripts/db-as-owner.sh docker compose run --rm -e FIRST_DB_URL inference-gateway \
 		.venv/bin/alembic -c packages/gateway/first_gateway/database/alembic.ini upgrade head
+
+# Set the first_apiserver / first_controller passwords from FIRST_DB_URL in
+# .env.secret.gateway / .env.secret.controller. Once, and after changing one.
+db-roles:
+	./scripts/db-as-owner.sh docker compose run --rm --no-deps \
+		-e FIRST_DB_URL -e FIRST_APISERVER_DB_URL -e FIRST_CONTROLLER_DB_URL \
+		inference-gateway .venv/bin/python -m first_gateway.database.roles
 
 # --- Backups (safe to run against a live stack; see scripts/README.md) --------
 
