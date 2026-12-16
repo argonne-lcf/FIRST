@@ -59,6 +59,13 @@ def test_minerva_discovery_is_pinned_to_the_reviewed_service_origin() -> None:
         if job["job_name"] in {"minerva-vllm", "minerva-node"}
     }
     assert set(jobs) == {"minerva-vllm", "minerva-node"}
+    assert jobs["minerva-node"]["relabel_configs"] == [
+        {"source_labels": ["exporter_type"], "regex": "node", "action": "keep"},
+        {"source_labels": ["node_class"], "regex": "login", "action": "drop"},
+    ]
+    assert jobs["minerva-vllm"]["relabel_configs"] == [
+        {"source_labels": ["exporter_type"], "regex": "(|vllm)", "action": "keep"}
+    ]
     for job in jobs.values():
         assert job["follow_redirects"] is False
         assert len(job["http_sd_configs"]) == 1
@@ -73,7 +80,7 @@ def test_minerva_discovery_is_pinned_to_the_reviewed_service_origin() -> None:
             assert tls["min_version"] == "TLS13"
 
 
-def test_login03_metrics_fragment_is_node_only_and_non_overlapping() -> None:
+def test_login03_metrics_is_fixed_and_independent_of_compute_discovery() -> None:
     jobs = _config("deploy", "prometheus-scrape.d", "minerva-login03-node.yml")[
         "scrape_configs"
     ]
@@ -81,18 +88,25 @@ def test_login03_metrics_fragment_is_node_only_and_non_overlapping() -> None:
     job = jobs[0]
     assert job["job_name"] == "minerva-node-login03"
     assert job["follow_redirects"] is False
-    assert job["relabel_configs"] == [
-        {"source_labels": ["exporter_type"], "regex": "node", "action": "keep"},
-        {"source_labels": ["node"], "regex": "minerva-login-03", "action": "keep"},
+    assert "http_sd_configs" not in job
+    assert "relabel_configs" not in job
+    assert job["static_configs"] == [
+        {
+            "targets": ["minerva-login-02.minerva.alcf.anl.gov:9443"],
+            "labels": {
+                "exporter_type": "node",
+                "node": "minerva-login-03",
+                "node_class": "login",
+                "instance": "minerva-login-03",
+                "cluster": "minerva",
+            },
+        }
     ]
-    discovery = job["http_sd_configs"][0]
-    assert discovery["url"].startswith(
-        "https://minerva-login-02.minerva.alcf.anl.gov:9443/"
-    )
-    for tls in (discovery["tls_config"], job["tls_config"]):
-        assert tls["server_name"] == "minerva-login-02.minerva.alcf.anl.gov"
-        assert tls["insecure_skip_verify"] is False
-        assert tls["min_version"] == "TLS13"
+    assert job["metrics_path"] == "/nodes/minerva-login-03/system/metrics"
+    tls = job["tls_config"]
+    assert tls["server_name"] == "minerva-login-02.minerva.alcf.anl.gov"
+    assert tls["insecure_skip_verify"] is False
+    assert tls["min_version"] == "TLS13"
 
 
 def test_login01_metrics_stays_fixed_and_failed_after_retirement() -> None:

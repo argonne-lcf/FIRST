@@ -120,6 +120,11 @@ scrape_configs:
       - source_labels: [exporter_type]
         regex: node
         action: keep
+      # The gateway's local login route stays pinned for its fixed physical
+      # scrape job. General discovery/scraping covers DGX hardware only.
+      - source_labels: [node_class]
+        regex: login
+        action: drop
     http_sd_configs:
       - url: https://minerva-login-02.minerva.alcf.anl.gov:9443/discovery/v1/prometheus
         refresh_interval: 15s
