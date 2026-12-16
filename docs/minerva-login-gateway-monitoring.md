@@ -27,11 +27,17 @@ discovery must keep the exact
 `exporter_type`, `instance`, `node`, `node_class`, port and incarnation labels.
 It must not substitute a different backend for a failed exporter.
 
-The separate `minerva-login03-node.yml` fragment is node-only and filters both
-`exporter_type=node` and `node=minerva-login-03`. Its dedicated physical-host
-telemetry is not another scheduler or compute-worker observer. Do not put
-login-03 in both that fragment and the general node inventory: that would
-produce duplicate scrapes even though the `job` labels differ. Retain pinned
+The separate `minerva-login03-node.yml` fragment has one fixed static target,
+not general HTTP-SD. It uses the verified login-02 service alias because the
+physical login-03 address is not the approved public gateway listener. The
+exact login-03 path matches only its own native exporter. Verify the selected
+service's physical certificate identity and actual mTLS metrics response; a
+service SAN alone does not prove physical identity. If another gateway cannot
+provide that exact pinned route, the scrape fails rather than substituting its
+own host. This dedicated telemetry is not another scheduler or compute-worker
+observer. It must remain present even when general discovery is compute-only.
+Do not put login-03 in both that fragment and the general node inventory: that
+would produce duplicate scrapes even though the `job` labels differ. Retain pinned
 `/nodes/<physical-node>/system/metrics` routes, mTLS, per-login certificates,
 node-local runtime/PID files and fail-closed host verification.
 
@@ -41,6 +47,22 @@ and inventory after stopping its gateway/exporter so the failed target remains
 visible as `up=0`. It never uses login-03 or a DGX backend as a substitute.
 The general destination inventory therefore contains the eight DGX exporters,
 while the two login hosts each retain their own separate fixed scrape.
+
+The gateway's runtime inventory includes its local login route, so its own
+physical NGINX can reach its own native exporter. Inventory carries the
+validated `node_class=login` label, and the general `minerva-node` job drops
+that class after HTTP-SD. `minerva-vllm` keeps its unchanged legacy/vLLM
+filter. Consequently the raw discovery document can include the gateway's
+local pinned route without duplicating that host in general DGX scraping.
+Only the two fixed physical jobs collect login-host telemetry.
+
+Once this configuration is deployed, an ordinary handover between already
+inventoried gateways does not require another FIRST repository change. The
+general jobs retain the stable, verified login-02 service origin, while each
+physical login keeps its own fixed target. Adding or retiring a physical
+gateway still requires a reviewed inventory/config change: deleting its fixed
+target would hide the failed scrape instead of preserving `up=0`, and an alias
+must never substitute a different physical host's metrics.
 
 `scheduler_observer` is a different, startup-scoped native-collector role.
 Keep exactly one scheduler-wide observer. Disable the outgoing observer with
@@ -60,8 +82,12 @@ jobs. Do not approximate this with an inventory or Prometheus relabel change.
    configuration with `promtool`, then actual FIRST Dev HTTP-SD and ingestion.
    Confirm all vLLM and DGX identities are retained, there is one copy of each,
    and unrelated API workers, clusters and targets are unchanged.
-4. Promote by installing only the reviewed current files. Recheck file hashes
-   and running configuration, run `promtool check config`, and SIGHUP only the
+4. Promote only the reviewed current files. When Prometheus individually
+   bind-mounts a config file, write reviewed contents into that existing inode
+   (plain `cp` to the existing file, not an atomic rename or `install`). Only
+   new files in the bind-mounted fragment directory may be created normally;
+   they must be readable by the Prometheus process. Recheck file hashes and
+   running configuration, run `promtool check config`, and SIGHUP only the
    verified Prometheus process/container. Do not recreate the FIRST API
    workers, run migrations, or run a release-wide rollout for this fragment.
 5. Verify fresh HTTP-SD and `up` samples. Merely publishing a file does not
