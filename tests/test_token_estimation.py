@@ -11,6 +11,7 @@ from first_common.schema.endpoints.base import BasePayload
 from first_common.schema.endpoints.llm import (
     AnthropicMessagesPayload,
     OpenAIChatCompletionsPayload,
+    OpenAICompletionsPayload,
     OpenAIEmbeddingsPayload,
     OpenAIResponsesPayload,
 )
@@ -246,6 +247,65 @@ def test_anthropic_messages_clamped_by_context() -> None:
     )
     # input=10, context=50 -> output clamped to 40, total 50.
     assert payload.estimate_tokens(50).total_estimated_tokens == 50
+
+
+# --------------------------------------------------------------------------
+# Legacy completions: prompt shapes
+# --------------------------------------------------------------------------
+
+
+def test_completions_string_prompt_plus_default_output() -> None:
+    payload = OpenAICompletionsPayload(model="m", prompt="p" * (CHARS_PER_TOKEN * 8))
+    est = payload.estimate_tokens(None)
+    assert est.total_estimated_tokens == 8 + DEFAULT_OUTPUT_ESTIMATE
+    assert est.input_chars == CHARS_PER_TOKEN * 8
+
+
+def test_completions_list_of_strings() -> None:
+    payload = OpenAICompletionsPayload(
+        model="m",
+        prompt=["a" * CHARS_PER_TOKEN * 3, "b" * CHARS_PER_TOKEN * 2],
+        max_tokens=10,
+    )
+    assert payload.estimate_tokens(None).total_estimated_tokens == 5 + 10
+
+
+def test_completions_pretokenized_ids_counted_directly() -> None:
+    payload = OpenAICompletionsPayload(model="m", prompt=[1, 2, 3, 4, 5], max_tokens=7)
+    est = payload.estimate_tokens(None)
+    assert est.total_estimated_tokens == 5 + 7
+    # No character basis, so settlement must not calibrate chars-per-token.
+    assert est.input_chars == 0
+
+
+def test_completions_batch_of_token_arrays() -> None:
+    payload = OpenAICompletionsPayload(
+        model="m", prompt=[[1, 2, 3], [4, 5]], max_tokens=1
+    )
+    assert payload.estimate_tokens(None).total_estimated_tokens == 5 + 1
+
+
+def test_completions_pretokenized_ignores_learned_chars_per_token() -> None:
+    payload = OpenAICompletionsPayload(model="m", prompt=[1] * 40, max_tokens=1)
+    assert (
+        payload.estimate_tokens(None, chars_per_token=1.0).total_estimated_tokens
+        == 40 + 1
+    )
+
+
+def test_completions_empty_prompt_floored_to_one() -> None:
+    payload = OpenAICompletionsPayload(model="m", prompt=[], max_tokens=1)
+    assert payload.estimate_tokens(None).total_estimated_tokens == 1 + 1
+
+
+def test_completions_clamped_by_context() -> None:
+    payload = OpenAICompletionsPayload(model="m", prompt=[1] * 10, max_tokens=100)
+    assert payload.estimate_tokens(15).total_estimated_tokens == 15
+
+
+def test_completions_prompt_is_required() -> None:
+    with pytest.raises(ValueError):
+        OpenAICompletionsPayload(model="m")  # type: ignore[call-arg]
 
 
 # --------------------------------------------------------------------------
