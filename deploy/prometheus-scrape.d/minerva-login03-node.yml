@@ -1,0 +1,35 @@
+scrape_configs:
+  # The physical login-03 exporter is available through the reviewed login-02
+  # service alias. Its discovery is node-only and does not own scheduler or
+  # compute-worker observations; the second keep also prevents future overlap.
+  - job_name: minerva-node-login03
+    scheme: https
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    honor_labels: false
+    follow_redirects: false
+    relabel_configs:
+      - source_labels: [exporter_type]
+        regex: node
+        action: keep
+      - source_labels: [node]
+        regex: minerva-login-03
+        action: keep
+    http_sd_configs:
+      - url: https://minerva-login-02.minerva.alcf.anl.gov:9443/discovery/v1/prometheus
+        refresh_interval: 15s
+        follow_redirects: false
+        tls_config:
+          ca_file: /run/secrets/upstream/minerva/ca.crt
+          cert_file: /run/secrets/upstream/minerva/client.crt
+          key_file: /run/secrets/upstream/minerva/client.key
+          server_name: minerva-login-02.minerva.alcf.anl.gov
+          insecure_skip_verify: false
+          min_version: TLS13
+    tls_config:
+      ca_file: /run/secrets/upstream/minerva/ca.crt
+      cert_file: /run/secrets/upstream/minerva/client.crt
+      key_file: /run/secrets/upstream/minerva/client.key
+      server_name: minerva-login-02.minerva.alcf.anl.gov
+      insecure_skip_verify: false
+      min_version: TLS13
