@@ -1,17 +1,7 @@
-# FIRST site for the prod host nginx: /etc/nginx/sites-available/first,
-# symlinked from sites-enabled/. Global settings (workers, log buffering, TLS
-# defaults) are in deploy/host/nginx.conf. Written for the prod VM's nginx 1.18
-# (Ubuntu 22.04): no `http2 on;`, and no `resolve` on upstream servers.
+# /etc/nginx/sites-available/first (symlinked from sites-enabled)
 #
 # On a new host, edit: set_real_ip_from (placeholders), server_name, and the
 # TLS certificate paths. Install: docs/deployment/docker.md, "Host nginx".
-#
-# Routing:
-#   /api/, /resource_server/   the V2 gateway replicas (app_server)
-#   /dashboard/                Analytics Grafana on inference-olap-01
-#   V1 TRANSITION section      the V1 gateway, for Sophia only. At V1 retirement
-#                              delete that section and `upstream v1_gateway`.
-#   anything else              404
 
 # --- Upstreams ---------------------------------------------------------------
 
@@ -33,11 +23,6 @@ upstream app_server {
     keepalive 128;
     # Below the gateway's own keep-alive (uvicorn --timeout-keep-alive 75).
     keepalive_timeout 60s;
-}
-
-# V1 TRANSITION: the V1 gunicorn gateway. Delete with the V1 section below.
-upstream v1_gateway {
-    server 127.0.0.1:7000;
 }
 
 # Analytics Grafana on inference-olap-01, over verified TLS. Its server
@@ -93,7 +78,7 @@ server {
     include snippets/ssl-params.conf;
 
     # The file log is written in 64k batches (at most 5 s late), not with one
-    # write() per request. The syslog copy (CELS central logging) must stay.
+    # write() per request
     access_log /var/log/nginx/access.log combined buffer=64k flush=5s;
     access_log syslog:server=unix:/dev/log,tag=Nginx_access,nohostname;
     error_log /var/log/nginx/error.log warn;
@@ -163,26 +148,6 @@ server {
 
         proxy_read_timeout 300s;
     }
-
-    # ===== V1 TRANSITION: Sophia stays on V1 until its V2 pilots are live =====
-    # At V1 retirement delete this location and `upstream v1_gateway`; the V2
-    # block below then serves all of /resource_server/. It must stay ABOVE the
-    # V2 block: nginx uses the first regex location that matches.
-    #   /resource_server/sophia/...        Sophia inference, jobs, models
-    #   /resource_server/list-endpoints    V1's list includes Sophia
-    location ~ ^/resource_server/(sophia/|list-endpoints/?$) {
-        limit_req zone=api_limit burst=512 nodelay;
-
-        proxy_pass http://v1_gateway;
-        include proxy_params;
-        proxy_set_header X-Request-Start "t=$msec";
-        proxy_pass_header X-Accel-Buffering;
-
-        add_header Strict-Transport-Security "max-age=31536000" always;
-
-        proxy_read_timeout 1800s;
-    }
-    # ===== END V1 TRANSITION ==================================================
 
     # The gateway's public prefixes: the V2 API, and the V1 compatibility shim.
     # No URI on proxy_pass, so the gateway sees the same path as the client.
