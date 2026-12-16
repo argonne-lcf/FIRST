@@ -156,11 +156,8 @@ def test_total_default_output_also_clamped() -> None:
 
 
 def test_base_payload_defaults_to_zero() -> None:
-    class Dummy(BasePayload):
-        endpoint = "dummy"
-
-    assert Dummy(model="m").estimate_tokens(1000).total_estimated_tokens == 0
-    assert Dummy(model="m").estimate_tokens(None).total_estimated_tokens == 0
+    assert BasePayload(model="m").estimate_tokens(1000).total_estimated_tokens == 0
+    assert BasePayload(model="m").estimate_tokens(None).total_estimated_tokens == 0
 
 
 def test_openai_chat_completions_input_plus_default_output() -> None:
@@ -443,10 +440,7 @@ def test_anthropic_learned_output_below_required_max_tokens() -> None:
 
 
 def test_base_payload_estimate_is_zero() -> None:
-    class Dummy(BasePayload):
-        endpoint = "dummy"
-
-    assert Dummy(model="m").estimate_tokens(1000) == TokenEstimate()
+    assert BasePayload(model="m").estimate_tokens(1000) == TokenEstimate()
 
 
 def test_estimate_input_chars_match_count_input_for_chat() -> None:

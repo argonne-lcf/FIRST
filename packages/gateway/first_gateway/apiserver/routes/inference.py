@@ -54,19 +54,10 @@ def _visible_models(config: RouterConfig, user: UserAuthEvent) -> list[ModelConf
 async def federated_inference(
     request: Request,
     inference: InferenceServiceDep,
-    config: RouterConfigDep,
     endpoint: str = Path(description=ENDPOINT_PATH_DESCRIPTION),
 ) -> Response:
-    payload = await request_payload(
-        request,
-        endpoint,
-        supported_endpoints={
-            protocol
-            for model in config.models
-            for protocol in model.supported_endpoints
-        },
-    )
-    return await inference.submit_inference(payload)
+    endpoint, payload = await request_payload(request, endpoint)
+    return await inference.submit_inference(payload, endpoint)
 
 
 @federated_router.get("/models", response_model=ModelListResponse)
@@ -86,20 +77,11 @@ async def deployment_inference(
     deployment_slug: str,
     request: Request,
     inference: InferenceServiceDep,
-    config: RouterConfigDep,
     endpoint: str = Path(description=ENDPOINT_PATH_DESCRIPTION),
 ) -> Response:
-    payload = await request_payload(
-        request,
-        endpoint,
-        supported_endpoints={
-            protocol
-            for model in config.models
-            for protocol in model.supported_endpoints
-        },
-    )
+    endpoint, payload = await request_payload(request, endpoint)
     return await inference.submit_inference(
-        payload, deployment_name=get_name_from_slug(deployment_slug)
+        payload, endpoint, deployment_name=get_name_from_slug(deployment_slug)
     )
 
 

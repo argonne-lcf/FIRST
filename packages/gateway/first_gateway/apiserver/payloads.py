@@ -1,17 +1,16 @@
 """Schema selection for dynamically routed inference payloads."""
 
-from collections.abc import Collection
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 from fastapi.exceptions import RequestValidationError
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
+from first_common.errors import NotFound
 from first_common.schema.endpoints.base import BasePayload
 from first_common.schema.endpoints.generic import GenericEndpointPayload
-from first_common.schema.endpoints.registry import payload_schemas
-
-_OBJECT = TypeAdapter(dict[str, Any])
+from first_common.schema.endpoints.registry import PAYLOAD_SCHEMAS
+from first_common.schema.types import normalize_proxy_path
 
 # A dynamic route has one OpenAPI request body. Describe the JSON object
 # honestly rather than pretending every endpoint uses the same typed payload.
@@ -38,32 +37,22 @@ ENDPOINT_PATH_DESCRIPTION = (
 )
 
 
-def _schema_for_endpoint(
-    endpoint: str, supported_endpoints: Collection[str]
-) -> type[BasePayload]:
-    if (schema := payload_schemas().get(endpoint)) is not None:
-        return schema
-    if endpoint not in supported_endpoints:
-        raise HTTPException(
-            status_code=404, detail=f"Unknown inference endpoint {endpoint!r}"
-        )
-    return GenericEndpointPayload
-
-
-async def request_payload(
-    request: Request, endpoint: str, *, supported_endpoints: Collection[str]
-) -> BasePayload:
-    """Parse a request with FastAPI's normal validation-error semantics."""
-    # Match the catalog's normalized endpoint names when callers include a
-    # trailing slash; the catch-all otherwise accepts it as a distinct path.
-    endpoint = endpoint.rstrip("/")
-    schema = _schema_for_endpoint(endpoint, supported_endpoints)
+async def request_payload(request: Request, endpoint: str) -> tuple[str, BasePayload]:
+    """
+    Normalize the URL's endpoint and parse the body with its schema, using
+    FastAPI's normal validation-error semantics.  Whether the requested model
+    supports the endpoint is checked later, by InferenceService.
+    """
+    try:
+        # Normalized like the catalog's supported_endpoints, so a leading or
+        # trailing slash still matches.
+        endpoint = normalize_proxy_path(endpoint)
+    except ValueError:
+        raise NotFound(f"Invalid inference endpoint {endpoint!r}") from None
+    schema = PAYLOAD_SCHEMAS.get(endpoint, GenericEndpointPayload)
     body = await request.body()
     try:
-        if schema is GenericEndpointPayload:
-            data = _OBJECT.validate_json(body)
-            return GenericEndpointPayload.model_validate(data | {"endpoint": endpoint})
-        return schema.model_validate_json(body)
+        return endpoint, schema.model_validate_json(body)
     except ValidationError as exc:
         errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
         raise RequestValidationError(errors, body=body) from exc

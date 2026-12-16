@@ -243,7 +243,12 @@ async def test_unary_relays_backend_body_as_received(
     payload = OpenAIChatCompletionsPayload(model="m", messages=[])
     client = await fake.serve_backend(upstream)
     response = await _service(monkeypatch)._handle_unary(
-        client, payload, model, deployment, deployment.backends[0]
+        client,
+        payload,
+        "chat/completions",
+        model,
+        deployment,
+        deployment.backends[0],
     )
     assert response.body == raw
     assert response.media_type == "application/json"
@@ -257,7 +262,12 @@ async def test_stream_relays_backend_chunks(monkeypatch: pytest.MonkeyPatch) -> 
     client = await fake.serve_backend(fake.stream([b"data: [DONE]\n\n"]))
     service = _service(monkeypatch)
     response = await service._handle_streaming(
-        client, payload, model, deployment, deployment.backends[0]
+        client,
+        payload,
+        "chat/completions",
+        model,
+        deployment,
+        deployment.backends[0],
     )
     assert isinstance(response, StreamingResponse)
     relayed = b"".join([chunk async for chunk in response.body_iterator])  # type: ignore[misc]
@@ -280,10 +290,15 @@ async def test_segmentation_sends_caller_identity(
 
     model = _config("https://backend.example/v1").models[0]
     deployment = model.deployments[0]
-    payload = GenericEndpointPayload(model="m", endpoint="segmentation", input_dir="/x")  # type: ignore[call-arg]
+    payload = GenericEndpointPayload.model_validate({"model": "m", "input_dir": "/x"})
     client = await fake.serve_backend(upstream)
     await _service(monkeypatch)._handle_unary(
-        client, payload, model, deployment, deployment.backends[0]
+        client,
+        payload,
+        "segmentation",
+        model,
+        deployment,
+        deployment.backends[0],
     )
     ((user_id, body),) = seen
     assert user_id == "user-uuid"
@@ -344,14 +359,18 @@ async def test_session_and_user_headers_are_forwarded(
     service.session_id = "sess-42"
 
     unary = OpenAIChatCompletionsPayload(model="m", messages=[])
-    await service._handle_unary(client, unary, model, deployment, backend)
-    segmentation = GenericEndpointPayload(
-        model="m", endpoint="segmentation", input_dir="/x"
-    )  # type: ignore[call-arg]
-    await service._handle_unary(client, segmentation, model, deployment, backend)
+    await service._handle_unary(
+        client, unary, "chat/completions", model, deployment, backend
+    )
+    segmentation = GenericEndpointPayload.model_validate(
+        {"model": "m", "input_dir": "/x"}
+    )
+    await service._handle_unary(
+        client, segmentation, "segmentation", model, deployment, backend
+    )
     stream = OpenAIChatCompletionsPayload(model="m", messages=[], stream=True)
     response = await service._handle_streaming(
-        client, stream, model, deployment, backend
+        client, stream, "chat/completions", model, deployment, backend
     )
     assert isinstance(response, StreamingResponse)
     _ = [chunk async for chunk in response.body_iterator]
@@ -372,13 +391,18 @@ async def test_timed_out_segmentation_is_not_retried(
 
     model = _config("https://backend.example/v1").models[0]
     deployment = model.deployments[0]
-    payload = GenericEndpointPayload(model="m", endpoint="segmentation", input_dir="/x")  # type: ignore[call-arg]
+    payload = GenericEndpointPayload.model_validate({"model": "m", "input_dir": "/x"})
     client = await fake.serve_backend(
         upstream, timeout=aiohttp.ClientTimeout(sock_read=0.05)
     )
     with pytest.raises(_UpstreamFailure) as exc:
         await _service(monkeypatch)._handle_unary(
-            client, payload, model, deployment, deployment.backends[0]
+            client,
+            payload,
+            "segmentation",
+            model,
+            deployment,
+            deployment.backends[0],
         )
     assert exc.value.retryable is False
 
@@ -406,7 +430,12 @@ async def test_refused_connection_is_retried_then_fails_over(
     try:
         with pytest.raises(_UpstreamFailure) as exc:
             await _service(monkeypatch)._handle_unary(
-                client, payload, model, deployment, deployment.backends[0]
+                client,
+                payload,
+                "chat/completions",
+                model,
+                deployment,
+                deployment.backends[0],
             )
     finally:
         await client.aclose()

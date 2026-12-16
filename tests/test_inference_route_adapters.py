@@ -6,10 +6,10 @@ from typing import Any
 
 import pytest
 import yaml
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 
-from first_common.schema.endpoints.base import BasePayload
+from first_common.errors import NotFound
 from first_common.schema.endpoints.generic import GenericEndpointPayload
 from first_common.schema.endpoints.llm import (
     AnthropicMessagesPayload,
@@ -17,9 +17,11 @@ from first_common.schema.endpoints.llm import (
     OpenAIEmbeddingsPayload,
     OpenAIResponsesPayload,
 )
+from first_common.schema.endpoints.registry import PAYLOAD_SCHEMAS
 from first_gateway.apiserver.payloads import request_payload
 from first_gateway.apiserver.routes.inference import router
 from first_gateway.apiserver.routes.v1_compat import router as v1_router
+from first_gateway.services.usage import USAGE_PARSERS
 
 _PROTOCOLS = (
     ("chat/completions", {"model": "m", "messages": []}, OpenAIChatCompletionsPayload),
@@ -47,7 +49,6 @@ _PROTOCOLS = (
         GenericEndpointPayload,
     ),
 )
-_SUPPORTED = {endpoint for endpoint, _, _ in _PROTOCOLS} | {"image/process"}
 _NON_IDEMPOTENT = {"tasks", "promptable-segmentation", "segmentation", "triton-rpc"}
 
 
@@ -58,68 +59,59 @@ def _request(body: bytes) -> Request:
     return Request({"type": "http", "method": "POST", "headers": []}, receive)
 
 
-def test_payloads_require_fixed_endpoint() -> None:
-    with pytest.raises(TypeError, match="non-empty `endpoint`"):
-
-        class MissingEndpointPayload(BasePayload):
-            pass
-
-
 @pytest.mark.parametrize(("endpoint", "body", "schema"), _PROTOCOLS)
 async def test_endpoint_selects_typed_or_generic_payload(
     endpoint: str, body: dict[str, Any], schema: type[Any]
 ) -> None:
-    payload = await request_payload(
-        _request(json.dumps(body).encode()), endpoint, supported_endpoints=_SUPPORTED
+    resolved, payload = await request_payload(
+        _request(json.dumps(body).encode()), endpoint
     )
+    assert resolved == endpoint
     assert type(payload) is schema
-    assert payload.endpoint == endpoint
     assert payload.retry_read_timeout is (endpoint not in _NON_IDEMPOTENT)
 
 
+@pytest.mark.parametrize("slashes", [("/", ""), ("", "/"), ("/", "/"), (" /", "/ ")])
 @pytest.mark.parametrize(("endpoint", "body", "schema"), _PROTOCOLS)
-async def test_trailing_slash_uses_same_payload(
-    endpoint: str, body: dict[str, Any], schema: type[Any]
+async def test_surrounding_slashes_normalize_to_catalog_endpoint(
+    endpoint: str, body: dict[str, Any], schema: type[Any], slashes: tuple[str, str]
 ) -> None:
-    payload = await request_payload(
-        _request(json.dumps(body).encode()),
-        f"{endpoint}/",
-        supported_endpoints=_SUPPORTED,
+    lead, trail = slashes
+    resolved, payload = await request_payload(
+        _request(json.dumps(body).encode()), f"{lead}{endpoint}{trail}"
     )
+    assert resolved == endpoint
     assert type(payload) is schema
-    assert payload.endpoint == endpoint
 
 
-async def test_catalog_declared_unregistered_endpoint_uses_generic_payload() -> None:
-    body = b'{"model":"m","blob":"AAAA","endpoint":"ignored"}'
-    payload = await request_payload(
-        _request(body), "image/process", supported_endpoints={"image/process"}
-    )
+async def test_unregistered_endpoint_passes_body_through_unchanged() -> None:
+    # The URL selects the endpoint; a body field named "endpoint" is just data.
+    body = b'{"model":"m","blob":"AAAA","endpoint":"backend-field"}'
+    resolved, payload = await request_payload(_request(body), "image/process")
+    assert resolved == "image/process"
     assert type(payload) is GenericEndpointPayload
-    assert payload.endpoint == "image/process"
-    assert payload.model_dump()["blob"] == "AAAA"
+    assert payload.model_dump(exclude_unset=True, mode="json") == {
+        "model": "m",
+        "blob": "AAAA",
+        "endpoint": "backend-field",
+    }
     assert payload.retry_read_timeout is False
 
 
-@pytest.mark.parametrize("endpoint", ["image/process", "tasks"])
-async def test_undeclared_generic_endpoint_returns_404_before_body(
-    endpoint: str,
-) -> None:
+@pytest.mark.parametrize("endpoint", ["", "/", "a/../b", "a/./b", "a b", "a//b"])
+async def test_invalid_endpoint_path_returns_404_before_body(endpoint: str) -> None:
     async def fail_receive() -> dict[str, Any]:
-        raise AssertionError("Undeclared endpoints must not read the body")
+        raise AssertionError("Invalid endpoints must not read the body")
 
     request = Request({"type": "http", "method": "POST", "headers": []}, fail_receive)
-    with pytest.raises(HTTPException) as exc_info:
-        await request_payload(request, endpoint, supported_endpoints=set())
-    assert exc_info.value.status_code == 404
+    with pytest.raises(NotFound):
+        await request_payload(request, endpoint)
 
 
 @pytest.mark.parametrize("body", [b"{", b"[]", b'{"model":"m"}'])
 async def test_dynamic_validation_raises_fastapi_422(body: bytes) -> None:
     with pytest.raises(RequestValidationError) as exc_info:
-        await request_payload(
-            _request(body), "chat/completions", supported_endpoints=set()
-        )
+        await request_payload(_request(body), "chat/completions")
     assert exc_info.value.body == body
     assert exc_info.value.errors()[0]["loc"][0] == "body"
 
@@ -128,7 +120,14 @@ async def test_dynamic_validation_raises_fastapi_422(body: bytes) -> None:
 async def test_non_idempotent_protocols_reject_streaming(endpoint: str) -> None:
     body = json.dumps({"model": "m", "stream": True}).encode()
     with pytest.raises(RequestValidationError):
-        await request_payload(_request(body), endpoint, supported_endpoints=_SUPPORTED)
+        await request_payload(_request(body), endpoint)
+
+
+def test_typed_payloads_have_usage_parsers() -> None:
+    # A typed (LLM) endpoint without a usage parser records zero tokens, so
+    # usage limits and analytics would silently undercount it.
+    missing = set(PAYLOAD_SCHEMAS) - set(USAGE_PARSERS)
+    assert not missing, f"Typed endpoints missing usage parsers: {sorted(missing)}"
 
 
 def test_live_manifest_protocols_have_adapter_coverage() -> None:

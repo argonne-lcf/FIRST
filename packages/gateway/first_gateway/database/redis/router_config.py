@@ -11,6 +11,7 @@ from first_common.schema.types import (
     OverloadPolicy,
     RouterParams,
     UsagePolicy,
+    normalize_proxy_path,
 )
 
 from .keys import Keys
@@ -80,7 +81,7 @@ class ModelConfig(BaseModel):
     @field_validator("supported_endpoints")
     @classmethod
     def normalize_endpoints(cls, v: list[str]) -> list[str]:
-        return [e.strip().strip("/") for e in v]
+        return [normalize_proxy_path(e) for e in v]
 
 
 class RouterConfig(BaseModel):

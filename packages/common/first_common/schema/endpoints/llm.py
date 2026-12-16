@@ -1,9 +1,8 @@
-from typing import Any, ClassVar, Literal
+from typing import Any
 
 from pydantic import Field
 
 from .base import BasePayload
-from .registry import payload_schema
 from .token_estimation import (
     CHARS_PER_TOKEN,
     TokenEstimate,
@@ -12,9 +11,7 @@ from .token_estimation import (
 
 
 # https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
-@payload_schema
 class OpenAIChatCompletionsPayload(BasePayload):
-    endpoint: ClassVar[Literal["chat/completions"]] = "chat/completions"
     messages: list[Any]
     stream: bool | None = Field(default=False)
     max_completion_tokens: int | None = Field(default=None, ge=1)
@@ -39,9 +36,7 @@ class OpenAIChatCompletionsPayload(BasePayload):
 
 
 # https://platform.openai.com/docs/api-reference/responses/create
-@payload_schema
 class OpenAIResponsesPayload(BasePayload):
-    endpoint: ClassVar[Literal["responses"]] = "responses"
     input: Any
     stream: bool | None = Field(default=False)
     max_output_tokens: int | None = Field(default=None, ge=1)
@@ -67,9 +62,7 @@ class OpenAIResponsesPayload(BasePayload):
 
 
 # https://docs.claude.com/en/api/messages
-@payload_schema
 class AnthropicMessagesPayload(BasePayload):
-    endpoint: ClassVar[Literal["messages"]] = "messages"
     messages: list[Any]
     system: str | list[Any] | None = Field(default=None)
     stream: bool | None = Field(default=False)
@@ -98,9 +91,7 @@ class AnthropicMessagesPayload(BasePayload):
 
 
 # https://platform.openai.com/docs/api-reference/embeddings/create
-@payload_schema
 class OpenAIEmbeddingsPayload(BasePayload):
-    endpoint: ClassVar[Literal["embeddings"]] = "embeddings"
     input: str | list[str] | list[int] | list[list[int]]
 
     def estimate_tokens(

@@ -339,6 +339,7 @@ async def _submit(
     framework: str,
     config: RouterConfig,
     payload: BasePayload,
+    endpoint: str,
 ) -> Response:
     model = config.models_by_name.get(payload.model) or config.models_by_alias.get(
         payload.model
@@ -352,7 +353,7 @@ async def _submit(
     deployment_name = _cluster_deployment(model, cluster)
     if deployment_name is not None:
         return await inference.submit_inference(
-            payload, deployment_name=deployment_name
+            payload, endpoint, deployment_name=deployment_name
         )
 
     # V1 pins by cluster: the model "was retired from this cluster" when one of
@@ -387,19 +388,11 @@ async def _submit(
 )
 async def v1_inference(
     cluster: str,
-    framework: str,
+    framework: str,  # path segment; irrelevant to routing in V2
     request: Request,
     inference: InferenceServiceDep,
     config: RouterConfigDep,
     endpoint: str = Path(description=ENDPOINT_PATH_DESCRIPTION),
 ) -> Response:
-    payload = await request_payload(
-        request,
-        endpoint,
-        supported_endpoints={
-            protocol
-            for model in config.models
-            for protocol in model.supported_endpoints
-        },
-    )
-    return await _submit(inference, cluster, framework, config, payload)
+    endpoint, payload = await request_payload(request, endpoint)
+    return await _submit(inference, cluster, framework, config, payload, endpoint)
