@@ -1,0 +1,25 @@
+scrape_configs:
+  # This fixed identity must remain after the login gateway/exporter stops,
+  # so its failed scrape is visible as up=0. Never substitute another host.
+  - job_name: minerva-node-login01
+    scheme: https
+    metrics_path: /nodes/minerva-login-01/system/metrics
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    honor_labels: false
+    follow_redirects: false
+    static_configs:
+      - targets: ["minerva-login-01.minerva.alcf.anl.gov:9443"]
+        labels:
+          exporter_type: node
+          node: minerva-login-01
+          node_class: login
+          instance: minerva-login-01
+          cluster: minerva
+    tls_config:
+      ca_file: /run/secrets/upstream/minerva/ca.crt
+      cert_file: /run/secrets/upstream/minerva/client.crt
+      key_file: /run/secrets/upstream/minerva/client.key
+      server_name: minerva-login-01.minerva.alcf.anl.gov
+      insecure_skip_verify: false
+      min_version: TLS13
