@@ -1,6 +1,8 @@
+import runpy
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).parents[1]
@@ -77,7 +79,7 @@ def test_prometheus_site_scrapes_live_in_fragments() -> None:
         job["job_name"] for job in prometheus["scrape_configs"]
     }
     fragments = sorted((ROOT / "deploy" / "prometheus-scrape.d").glob("*.yml"))
-    assert [path.name for path in fragments] == [
+    assert [path.name for path in fragments if path.name != "minerva-compute.yml"] == [
         "minerva-login01-node.yml",
         "minerva-login03-node.yml",
         "tara-pilot-node.yml",
@@ -86,11 +88,29 @@ def test_prometheus_site_scrapes_live_in_fragments() -> None:
     assert [job["job_name"] for job in tara["scrape_configs"]] == ["pilot-node-tara"]
 
 
-def test_minerva_discovery_is_pinned_to_the_reviewed_service_origin() -> None:
-    jobs = {
-        job["job_name"]: job
-        for job in _config("deploy", "prometheus.yml")["scrape_configs"]
-        if job["job_name"] in {"minerva-vllm", "minerva-node"}
+@pytest.mark.parametrize("login", ["01", "02"])
+def test_minerva_discovery_is_pinned_to_the_reviewed_service_origin(
+    tmp_path: Path, login: str
+) -> None:
+    tool = runpy.run_path(str(ROOT / "scripts/minerva-monitoring.py"))
+    origin = f"minerva-login-{login}.minerva.alcf.anl.gov"
+    check = tool["check"]
+    with pytest.raises(ValueError, match="missing"):
+        check(tmp_path, None)
+    with pytest.raises(ValueError, match="unreviewed"):
+        check(tmp_path, "other.invalid")
+    assert check(tmp_path, origin) == check(tmp_path, None) == origin
+    with pytest.raises(FileExistsError):
+        check(tmp_path, origin)
+    path = tmp_path / "minerva-compute.yml"
+    config = yaml.safe_load(path.read_text())
+    path.write_text("scrape_configs: []")
+    with pytest.raises(ValueError, match="unrecognized"):
+        check(tmp_path, None)
+    jobs = {job["job_name"]: job for job in config["scrape_configs"]}
+    assert len(config["scrape_configs"]) == 2
+    assert not jobs.keys() & {
+        j["job_name"] for j in _config("deploy", "prometheus.yml")["scrape_configs"]
     }
     assert set(jobs) == {"minerva-vllm", "minerva-node"}
     assert jobs["minerva-node"]["relabel_configs"] == [
@@ -104,12 +124,10 @@ def test_minerva_discovery_is_pinned_to_the_reviewed_service_origin() -> None:
         assert job["follow_redirects"] is False
         assert len(job["http_sd_configs"]) == 1
         discovery = job["http_sd_configs"][0]
-        assert discovery["url"] == (
-            "https://minerva-login-02.minerva.alcf.anl.gov:9443/discovery/v1/prometheus"
-        )
+        assert discovery["url"] == f"https://{origin}:9443/discovery/v1/prometheus"
         assert discovery["follow_redirects"] is False
         for tls in (discovery["tls_config"], job["tls_config"]):
-            assert tls["server_name"] == "minerva-login-02.minerva.alcf.anl.gov"
+            assert tls["server_name"] == origin
             assert tls["insecure_skip_verify"] is False
             assert tls["min_version"] == "TLS13"
 

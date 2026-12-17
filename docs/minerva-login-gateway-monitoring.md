@@ -56,49 +56,38 @@ filter. Consequently the raw discovery document can include the gateway's
 local pinned route without duplicating that host in general DGX scraping.
 Only the two fixed physical jobs collect login-host telemetry.
 
-Once this configuration is deployed, an ordinary handover between already
-inventoried gateways does not require another FIRST repository change. The
-general jobs retain the stable, verified login-02 service origin, while each
-physical login keeps its own fixed target. Adding or retiring a physical
-gateway still requires a reviewed inventory/config change: deleting its fixed
-target would hide the failed scrape instead of preserving `up=0`, and an alias
-must never substitute a different physical host's metrics.
+## One-time migration, then per-handover selection
 
-`scheduler_observer` is a different, startup-scoped native-collector role.
-Keep exactly one scheduler-wide observer. Disable the outgoing observer with
-its verified lifecycle configuration, transfer ownership with a freshly
-reviewed destination configuration, and verify a fresh successful bounded
-query before retiring the source gateway. A failed qstat result is not zero
-jobs. Do not approximate this with an inventory or Prometheus relabel change.
+The two compute jobs now live together in site state, not in the main YAML.
+Before installing the new main file, stage the fragment for the **current**
+discovery owner. For example, for physical login-03 serving the login-02 alias:
 
-## Reviewed promotion
+```sh
+python3 scripts/minerva-monitoring.py bootstrap --origin minerva-login-02.minerva.alcf.anl.gov
+make minerva-monitoring-check
+```
 
-1. Refresh real state and preserve sanitized baseline targets and identities.
-   The previous baseline was six vLLM targets, eight DGX exporters, and one
-   login exporter. Preserve an intentionally unavailable target as `up=0`.
-2. Qualify the destination NGINX's full discovery and fixed node metrics
-   routes, including all expected DGX targets, before changing FIRST.
-3. Verify the reviewed node-only fragment and an atomic full-discovery
-   configuration with `promtool`, then actual FIRST Dev HTTP-SD and ingestion.
-   Confirm all vLLM and DGX identities are retained, there is one copy of each,
-   and unrelated API workers, clusters and targets are unchanged.
-4. Promote only the reviewed current files. When Prometheus individually
-   bind-mounts a config file, write reviewed contents into that existing inode
-   (plain `cp` to the existing file, not an atomic rename or `install`). Only
-   new files in the bind-mounted fragment directory may be created normally;
-   they must be readable by the Prometheus process. Recheck file hashes and
-   running configuration, run `promtool check config`, and SIGHUP only the
-   verified Prometheus process/container. Do not recreate the FIRST API
-   workers, run migrations, or run a release-wide rollout for this fragment.
-5. Verify fresh HTTP-SD and `up` samples. Merely publishing a file does not
-   prove ingestion. Do not claim a monitoring gap is absent from file checks.
+Bootstrap is exclusive: never overwrite a selection during installation or
+a routine FIRST release. The resulting `deploy/prometheus-scrape.d/minerva-compute.yml`
+is ignored by git; back it up with site state. For a custom mount pass its
+absolute path via `--directory` or export FIRST_PROMETHEUS_SCRAPE_DIR in the
+operator shell as well as Compose. Bootstrap before direct Compose starts;
+a missing fragment means absent jobs. Do not bootstrap into a live directory
+while an automatic reload is possible. For the initial migration hold reloads,
+preserve the main bind inode, stage both files, check the assembled configuration
+with promtool and HUP only Prometheus. Undo both changes on failure. Test Dev
+before production. Do not run a release-wide rollout for this change.
 
-With the intended login-03 destination, the normal settled topology has six
-vLLM targets and ten node targets: eight DGX, login-01, and the separate
-login-03 exporter. Counts and health must come from a fresh inventory; preserve
-any intentionally unavailable pre-existing target rather than deleting it to
-make results healthy. The eventual login-01 exporter/gateway stop must leave
-its inventory target failed as `up=0`, with no substitute host.
+For every handover, after public destination validation use the gateway
+`bin/login-rollout monitoring` workflow. Prepare identical vLLM and DGX
+discovery on the new gateway before selecting it. Only one origin is scraped;
+never add a second copy of the jobs. Keep the two fixed login jobs intact.
+Require verified fresh samples for the same compute identities before
+demoting old discovery. Transfer the scheduler separately, stopping the old
+observer before enabling the new one; leave both host exporters enabled.
+Recheck that only the selected physical login emits fresh scheduler samples.
+Do not retire the source on missing evidence. An inference rollback requires
+a corresponding monitoring reconciliation, not a change to the fixed jobs.
 
 Old-client replacement evidence remains subject to FIRST PR438's 20-minute
 forced-close limit and lack of centralized per-worker settlement proof. This

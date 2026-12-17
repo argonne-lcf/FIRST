@@ -1,0 +1,66 @@
+scrape_configs:
+  # Direct per-instance Minerva discovery; do not scrape its logical deployments.
+  # Discovery and target scrapes each need their own verified mTLS identity.
+  - job_name: minerva-vllm
+    scheme: https
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    honor_labels: false
+    follow_redirects: false
+    # Accept legacy untyped instances; exclude hardware targets from this job.
+    relabel_configs:
+      - source_labels: [exporter_type]
+        regex: '(|vllm)'
+        action: keep
+    http_sd_configs:
+      - url: https://@MINERVA_ORIGIN@:9443/discovery/v1/prometheus
+        refresh_interval: 15s
+        follow_redirects: false
+        tls_config:
+          ca_file: /run/secrets/upstream/minerva/ca.crt
+          cert_file: /run/secrets/upstream/minerva/client.crt
+          key_file: /run/secrets/upstream/minerva/client.key
+          server_name: @MINERVA_ORIGIN@
+          insecure_skip_verify: false
+          min_version: TLS13
+    tls_config:
+      ca_file: /run/secrets/upstream/minerva/ca.crt
+      cert_file: /run/secrets/upstream/minerva/client.crt
+      key_file: /run/secrets/upstream/minerva/client.key
+      server_name: @MINERVA_ORIGIN@
+      insecure_skip_verify: false
+      min_version: TLS13
+
+  - job_name: minerva-node
+    scheme: https
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    honor_labels: false
+    follow_redirects: false
+    relabel_configs:
+      - source_labels: [exporter_type]
+        regex: node
+        action: keep
+      # The gateway's local login route stays pinned for its fixed physical
+      # scrape job. General discovery/scraping covers DGX hardware only.
+      - source_labels: [node_class]
+        regex: login
+        action: drop
+    http_sd_configs:
+      - url: https://@MINERVA_ORIGIN@:9443/discovery/v1/prometheus
+        refresh_interval: 15s
+        follow_redirects: false
+        tls_config:
+          ca_file: /run/secrets/upstream/minerva/ca.crt
+          cert_file: /run/secrets/upstream/minerva/client.crt
+          key_file: /run/secrets/upstream/minerva/client.key
+          server_name: @MINERVA_ORIGIN@
+          insecure_skip_verify: false
+          min_version: TLS13
+    tls_config:
+      ca_file: /run/secrets/upstream/minerva/ca.crt
+      cert_file: /run/secrets/upstream/minerva/client.crt
+      key_file: /run/secrets/upstream/minerva/client.key
+      server_name: @MINERVA_ORIGIN@
+      insecure_skip_verify: false
+      min_version: TLS13

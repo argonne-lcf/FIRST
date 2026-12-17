@@ -74,7 +74,11 @@ compose-down:
 admin-sdk:  # regenerate the admin console's typed client; no stack needed
 	cd packages/admin-console && npm run gen-sdk
 
-compose-up:
+.PHONY: minerva-monitoring-check
+minerva-monitoring-check:
+	python3 scripts/minerva-monitoring.py check
+
+compose-up: minerva-monitoring-check
 	docker compose up -d
 
 watch-logs:
@@ -121,7 +125,7 @@ prod-init:
 
 # Release a new gateway image with no downtime and no lost logs. There is no
 # `prod-up`: a plain `up` recreates every replica at once and deletes their logs.
-prod-rollout:
+prod-rollout: minerva-monitoring-check
 	$(PROD_COMPOSE) ./scripts/prod-rollout.sh
 
 # Complete (or clean up after) an interrupted prod-rollout.
