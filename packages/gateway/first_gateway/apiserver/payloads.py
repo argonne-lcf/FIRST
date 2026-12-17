@@ -54,5 +54,16 @@ async def request_payload(request: Request, endpoint: str) -> tuple[str, BasePay
     try:
         return endpoint, schema.model_validate_json(body)
     except ValidationError as exc:
+        try:
+            # Invalid JSON errors carry the raw bytes as input, which FastAPI's
+            # 422 handler .decode()s: a non-UTF-8 body would crash it into a 500.
+            body.decode()
+        except UnicodeDecodeError:
+            error = {
+                "type": "string_unicode",
+                "loc": ("body",),
+                "msg": "Request body is not valid UTF-8 text",
+            }
+            raise RequestValidationError([error], body=body) from exc
         errors = [{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]
         raise RequestValidationError(errors, body=body) from exc

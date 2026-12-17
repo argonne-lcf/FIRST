@@ -1,5 +1,6 @@
 """Dynamic route selection and validation for inference payloads."""
 
+import gzip
 import json
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ import pytest
 import yaml
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.testclient import TestClient
 
 from first_common.errors import NotFound
 from first_common.schema.endpoints.generic import GenericEndpointPayload
@@ -116,6 +118,40 @@ async def test_dynamic_validation_raises_fastapi_422(body: bytes) -> None:
         await request_payload(_request(body), "chat/completions")
     assert exc_info.value.body == body
     assert exc_info.value.errors()[0]["loc"][0] == "body"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        gzip.compress(b'{"model":"m","messages":[]}'),
+        b"\xff\xfe not utf-8",
+        # Well-formed JSON with a non-UTF-8 string: pydantic rejects it too,
+        # so the success path can skip decoding.
+        b'{"model":"m","messages":[{"role":"user","content":"\xff"}]}',
+    ],
+)
+def test_non_utf8_body_returns_422_not_500(body: bytes) -> None:
+    # FastAPI's 422 handler .decode()s bytes inputs; a non-UTF-8 body (seen
+    # in prod as gzip-compressed bodies) used to crash it into a 500.
+    app = FastAPI()
+
+    @app.post("/{endpoint:path}")
+    async def view(request: Request, endpoint: str) -> dict[str, str]:
+        await request_payload(request, endpoint)
+        return {}
+
+    response = TestClient(app).post(
+        "/chat/completions",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 422
+    [error] = response.json()["detail"]
+    assert error == {
+        "type": "string_unicode",
+        "loc": ["body"],
+        "msg": "Request body is not valid UTF-8 text",
+    }
 
 
 @pytest.mark.parametrize("endpoint", sorted(_NON_IDEMPOTENT))
