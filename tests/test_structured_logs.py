@@ -654,6 +654,23 @@ def _server_timing(resp: httpx.Response) -> dict[str, float]:
     return out
 
 
+def _phase(stat: str, phase: str, streaming: bool) -> float:
+    """A ``gateway_request_phase_seconds`` sample: stat is "count" or "sum"."""
+    labels = {"phase": phase, "streaming": str(streaming).lower()}
+    return (
+        REGISTRY.get_sample_value(f"gateway_request_phase_seconds_{stat}", labels)
+        or 0.0
+    )
+
+
+def _phase_snapshot(streaming: bool) -> dict[tuple[str, str], float]:
+    return {
+        (stat, phase): _phase(stat, phase, streaming)
+        for stat in ("count", "sum")
+        for phase in ("queue", "overhead", "upstream")
+    }
+
+
 async def test_unary_response_reports_gateway_and_upstream_time(
     client: httpx.AsyncClient,
 ) -> None:
@@ -670,6 +687,7 @@ async def test_unary_response_reports_gateway_and_upstream_time(
         return web.json_response(body)
 
     await _inject_backend(slow_backend)
+    before = _phase_snapshot(streaming=False)
     resp = await client.post(
         "/api/federated/v1/chat/completions",
         headers=auth_header(USER_TOKEN),
@@ -681,21 +699,40 @@ async def test_unary_response_reports_gateway_and_upstream_time(
     assert 'desc="attempts=1"' in resp.headers["server-timing"]
     assert "queue" not in timing  # no proxy stamp on this request
 
+    # The histogram records the header's phases, overhead split out.
+    after = _phase_snapshot(streaming=False)
+    delta = {k: after[k] - before[k] for k in after}
+    assert delta["count", "upstream"] == delta["count", "overhead"] == 1
+    assert delta["count", "queue"] == 0
+    assert delta["sum", "upstream"] * 1000 == pytest.approx(
+        timing["upstream"], abs=0.01
+    )
+    overhead_ms = timing["gateway"] - timing["upstream"]
+    assert delta["sum", "overhead"] * 1000 == pytest.approx(overhead_ms, abs=0.02)
+
 
 async def test_streaming_response_reports_time_to_upstream_headers(
     client: httpx.AsyncClient,
 ) -> None:
     _seed_streaming_config()
     await _inject_streaming_backend()
+    before = _phase_snapshot(streaming=True)
     async with client.stream(
         "POST",
         "/api/federated/v1/chat/completions",
-        headers=auth_header(USER_TOKEN),
+        headers={
+            **auth_header(USER_TOKEN),
+            "X-Request-Start": f"t={time.time() - 0.01:.3f}",
+        },
         json={**_CHAT, "stream": True},
     ) as resp:
         timing = _server_timing(resp)
         assert 0 <= timing["upstream"] <= timing["gateway"]
+        assert "queue" in timing
         await resp.aread()
+    after = _phase_snapshot(streaming=True)
+    for phase in ("queue", "overhead", "upstream"):
+        assert after["count", phase] - before["count", phase] == 1
 
 
 async def test_upstream_error_still_reports_upstream_time(
@@ -723,9 +760,12 @@ async def test_upstream_error_still_reports_upstream_time(
 async def test_queue_time_from_proxy_stamp(
     client: httpx.AsyncClient, stamp: Callable[[], str], expect_queue: bool
 ) -> None:
+    before = _phase("count", "queue", streaming=False)
     resp = await client.get("/health", headers={"X-Request-Start": stamp()})
     timing = _server_timing(resp)
     assert "upstream" not in timing  # no backend was called
+    # Requests that never reach a backend stay out of the phase histogram.
+    assert _phase("count", "queue", streaming=False) == before
     assert ("queue" in timing) is expect_queue
     if expect_queue:
         assert 240 <= timing["queue"] < 5000

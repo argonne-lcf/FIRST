@@ -34,6 +34,10 @@ its own end-to-end latency without access to the logs::
 For a streaming response the headers precede the body, so ``gateway`` and
 ``upstream`` both stop at the first byte: they cover the time to open the
 stream, not to relay it.
+
+For requests that reached a backend, the same phases (``queue``, ``upstream``
+and ``overhead`` = ``gateway - upstream``) are observed in the
+``gateway_request_phase_seconds`` histogram (see ``metrics.py``).
 """
 
 import time
@@ -52,7 +56,7 @@ from .context import (
     _request_timing_ctx,
     origin_ip_from_scope,
 )
-from .metrics import HTTP_RESPONSES
+from .metrics import HTTP_RESPONSES, PHASES
 
 # Constant probe traffic; the only anonymous route worth suppressing.
 _SKIP_PATHS = {"/health", f"{API_PREFIX}/health"}
@@ -73,13 +77,28 @@ def _queue_ms(scope: Scope, now: float) -> float | None:
     return None
 
 
-def _server_timing(queue_ms: float | None, t0: float, timing: RequestTiming) -> bytes:
+def _server_timing(
+    queue_ms: float | None, t0: float, timing: RequestTiming, streaming: bool
+) -> bytes:
+    """Build the Server-Timing header and record the same phases in Prometheus.
+
+    Only requests that reached a backend are observed: the histogram answers
+    "what does the gateway add to an inference request", which probes, admin
+    calls and requests rejected before any attempt would dilute.
+    """
+    gateway_sec = time.perf_counter() - t0
     parts = [] if queue_ms is None else [f"queue;dur={queue_ms:.2f}"]
-    parts.append(f"gateway;dur={(time.perf_counter() - t0) * 1000:.2f}")
+    parts.append(f"gateway;dur={gateway_sec * 1000:.2f}")
     if timing.attempts:
         parts.append(
             f"upstream;dur={timing.upstream_sec * 1000:.2f}"
             f';desc="attempts={timing.attempts}"'
+        )
+        if queue_ms is not None:
+            PHASES["queue", streaming].observe(queue_ms / 1000)
+        PHASES["upstream", streaming].observe(timing.upstream_sec)
+        PHASES["overhead", streaming].observe(
+            max(0.0, gateway_sec - timing.upstream_sec)
         )
     return ", ".join(parts).encode()
 
@@ -135,7 +154,10 @@ class ResponseLogMiddleware:
                     **message,
                     "headers": [
                         *headers,
-                        (b"server-timing", _server_timing(queue_ms, t0, timing)),
+                        (
+                            b"server-timing",
+                            _server_timing(queue_ms, t0, timing, streaming),
+                        ),
                     ],
                 }
             elif message["type"] == "http.response.body":

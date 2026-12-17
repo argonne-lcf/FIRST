@@ -7,15 +7,21 @@ alerter's gateway-errors check (controllers/workers/health_alerter) alerts on
 them.
 
 Kept deliberately cheap: one counter increment (~0.5 us) per response and per
-upstream attempt, and labels of small, bounded cardinality (no user, model or
-path labels).  The metrics port is never published or proxied by nginx.
+upstream attempt, up to three histogram observations (~1 us each) per inference
+request, and labels of small, bounded cardinality (no user, model or path
+labels).  The metrics port is never published or proxied by nginx.
 """
 
 import logging
 import threading
 from wsgiref.simple_server import WSGIServer
 
-from prometheus_client import Counter, disable_created_metrics, start_http_server
+from prometheus_client import (
+    Counter,
+    Histogram,
+    disable_created_metrics,
+    start_http_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +41,36 @@ INFERENCE_ATTEMPTS = Counter(
     ["outcome", "deployment"],
 )
 
+REQUEST_PHASE_SECONDS = Histogram(
+    "gateway_request_phase_seconds",
+    "Phases of the apiserver's time to response headers, as in the "
+    "Server-Timing header, for requests that reached an inference backend. "
+    "queue: proxy stamp to middleware (only with an X-Request-Start stamp); "
+    "upstream: waiting on backends, summed over attempts; overhead: the "
+    "gateway's own time, i.e. Server-Timing gateway minus upstream. "
+    "streaming='true' phases stop at the backend's first byte.",
+    ["phase", "streaming"],
+    # Overhead is milliseconds and upstream can be minutes: one range, finer
+    # at the low end so overhead quantiles interpolate within a few ms.
+    buckets=(
+        0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5,
+        1, 2, 5, 10, 20, 60, 120, 300,
+    ),
+)  # fmt: skip
+
 # increase() takes a series' first sample as its baseline, so a 500 that
 # creates the series would never be counted. Start the alerted-on codes at 0.
 # (A deployment's first failed attempt on each replica is missed the same way;
 # negligible against the upstream alert's minimum count.)
 for _code in ("500", "502", "503", "504"):
     HTTP_RESPONSES.labels(_code)
+
+# Resolved once: observe() then skips the labels() lookup on the request path.
+PHASES = {
+    (phase, streaming): REQUEST_PHASE_SECONDS.labels(phase, str(streaming).lower())
+    for phase in ("queue", "overhead", "upstream")
+    for streaming in (False, True)
+}
 
 
 def start_metrics_server(port: int) -> tuple[WSGIServer, threading.Thread]:
