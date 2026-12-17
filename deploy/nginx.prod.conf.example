@@ -25,12 +25,6 @@ upstream app_server {
     keepalive_timeout 60s;
 }
 
-# V1 TRANSITION: legacy gateway, outside the V2 rollout port ranges.
-upstream v1_gateway {
-    server 127.0.0.1:7000;
-    keepalive 128;
-}
-
 # Analytics Grafana on inference-olap-01, over verified TLS. Its server
 # certificate is signed by the FIRST-analytics CA: copy that CA's public
 # certificate (clickhouse/certs/ca.crt on the analytics VM) to the path below.
@@ -155,28 +149,6 @@ server {
         proxy_ssl_session_reuse on;
 
         proxy_read_timeout 300s;
-    }
-
-    # V1 TRANSITION: first matching regex wins. Remove with v1_gateway
-    # when Sophia moves to V2. Keep the original URI and API proxy policy.
-    location ~ ^/resource_server/(sophia/|list-endpoints/?$) {
-        limit_req zone=api_limit burst=512 nodelay;
-        proxy_pass http://v1_gateway;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Request-Start "t=$msec";
-        proxy_redirect off;
-        proxy_buffering off;
-        gzip off;
-        proxy_connect_timeout 5s;
-        proxy_send_timeout 900s;
-        proxy_read_timeout 900s;
-        send_timeout 900s;
     }
 
     # The gateway's public prefixes: the V2 API, and the V1 compatibility shim.

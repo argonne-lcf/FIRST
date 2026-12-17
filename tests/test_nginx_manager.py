@@ -441,31 +441,21 @@ def test_prod_frontdoor_hides_version_and_sends_hsts() -> None:
     assert not re.search(r"(?m)^\s*add_header\s+", locations)
 
 
-def test_prod_frontdoor_keeps_only_sophia_on_v1() -> None:
+def test_prod_frontdoor_routes_all_clusters_to_v2() -> None:
     config = (
         Path(__file__).resolve().parents[1] / "deploy" / "nginx.prod.conf.example"
     ).read_text()
-    # nginx takes the first matching regex location, so the V1 carve-out must
-    # come before the V2 catch-all for /resource_server/.
-    v1 = config.index("location ~ ^/resource_server/(sophia/|list-endpoints/?$)")
-    v2 = config.index("location ~ ^/(api|resource_server)/")
-    assert v1 < v2
-    assert "server 127.0.0.1:7000;" in _block(config, "upstream v1_gateway")
-    legacy = _block(config, "location ~ ^/resource_server/(sophia/|list-endpoints/?$)")
-    api = _block(config, "location ~ ^/(api|resource_server)/")
-    assert "proxy_pass http://v1_gateway;" in legacy
+    # V2 serves the compatibility paths too. A more specific location could
+    # intercept Sophia or list-endpoints before the shared gateway route.
+    public = re.split(r"(?m)^server \{", config)[1]
+    public = re.sub(r"(?m)#.*$", "", public)
+    gateway = "location ~ ^/(api|resource_server)/"
+    locations = re.findall(r"(?m)^\s*(location[^\n{]+)\{", public)
+    assert [loc.strip() for loc in locations if "resource_server" in loc] == [gateway]
+    api = _block(public, gateway)
     assert "proxy_pass http://app_server;" in api
-
-    # The transition must not bypass API limits or change streaming behavior.
-    def directives(block: str) -> list[str]:
-        return [
-            line.strip() for line in block.splitlines() if line.strip().endswith(";")
-        ]
-
-    assert directives(legacy) == directives(api.replace("app_server", "v1_gateway"))
-    assert re.findall(r"proxy_pass http://v1_gateway;", config) == [
-        "proxy_pass http://v1_gateway;"
-    ]
+    assert "limit_req zone=api_limit burst=512 nodelay;" in api
+    assert "v1_gateway" not in config
     # Chat bodies stay in memory instead of a temp file per request.
     assert "client_body_buffer_size 1m;" in config
 
