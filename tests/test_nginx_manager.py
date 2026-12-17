@@ -431,12 +431,14 @@ def test_prod_frontdoor_hides_version_and_sends_hsts() -> None:
     config = (
         Path(__file__).resolve().parents[1] / "deploy" / "nginx.prod.conf.example"
     ).read_text()
-    server_preamble = re.split(r"(?m)^server \{", config, maxsplit=1)[1].split(
-        "location", 1
-    )[0]
-    assert "server_tokens off;" in server_preamble
-    api = _block(config, "location ~ ^/(api|resource_server)/")
-    assert 'add_header Strict-Transport-Security "max-age=31536000" always;' in api
+    # Ignore comments (including the explanation of header inheritance).
+    public = re.split(r"(?m)^server \{", config)[1]
+    public = re.sub(r"(?m)#.*$", "", public)
+    preamble, locations = re.split(r"(?m)^\s*location\s+", public, maxsplit=1)
+    assert "server_tokens off;" in preamble
+    assert 'add_header Strict-Transport-Security "max-age=31536000" always;' in preamble
+    # On the production nginx version any local add_header cancels inheritance.
+    assert not re.search(r"(?m)^\s*add_header\s+", locations)
 
 
 def test_prod_frontdoor_keeps_only_sophia_on_v1() -> None:
@@ -448,6 +450,19 @@ def test_prod_frontdoor_keeps_only_sophia_on_v1() -> None:
     v1 = config.index("location ~ ^/resource_server/(sophia/|list-endpoints/?$)")
     v2 = config.index("location ~ ^/(api|resource_server)/")
     assert v1 < v2
+    assert "server 127.0.0.1:7000;" in _block(config, "upstream v1_gateway")
+    legacy = _block(config, "location ~ ^/resource_server/(sophia/|list-endpoints/?$)")
+    api = _block(config, "location ~ ^/(api|resource_server)/")
+    assert "proxy_pass http://v1_gateway;" in legacy
+    assert "proxy_pass http://app_server;" in api
+
+    # The transition must not bypass API limits or change streaming behavior.
+    def directives(block: str) -> list[str]:
+        return [
+            line.strip() for line in block.splitlines() if line.strip().endswith(";")
+        ]
+
+    assert directives(legacy) == directives(api.replace("app_server", "v1_gateway"))
     assert re.findall(r"proxy_pass http://v1_gateway;", config) == [
         "proxy_pass http://v1_gateway;"
     ]
