@@ -544,10 +544,9 @@ sudo nginx -t && sudo systemctl reload nginx
 ```
 
 Both files target the prod VM's nginx 1.18. The site sends `/api/` and
-`/resource_server/` to the V2 replicas, except a marked **V1 TRANSITION** block
-that keeps `/resource_server/sophia/` and `/resource_server/list-endpoints` on
-the V1 gateway until Sophia runs on V2 pilots. At V1 retirement, delete that
-block and `upstream v1_gateway`.
+`/resource_server/` to the V2 replicas for every cluster, including Sophia.
+V2 serves the compatibility paths, including `/resource_server/list-endpoints`,
+without a separate V1 upstream.
 
 Host nginx serves only the user-facing API. The admin console and admin API
 stay on `127.0.0.1:9100` (see [Components](#components)); never add a
