@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from typing import AsyncGenerator
+from typing import AsyncGenerator, cast
 
 import pytest
 from redis.asyncio import Redis
@@ -403,6 +403,65 @@ class TestDoubleSettleSafety:
         )
         sweep = await ac.settle("req-1", actual_tokens=None)
         assert (hot, sweep) == (True, False)
+
+
+class TestAdmitReplay:
+    """The Redis client retries a call whose reply was lost, so admit.lua may
+    run twice for one request: the replay must return the first admission and
+    change nothing."""
+
+    async def _snapshot(self, redis: Redis) -> dict[str, object]:
+        out: dict[str, object] = {}
+        keys = cast("list[str]", await redis.keys("*"))  # decode_responses
+        for key in sorted(keys):
+            kind = await redis.type(key)
+            if kind == "zset":
+                out[key] = await redis.zrange(key, 0, -1, withscores=True)
+            elif kind == "string":
+                out[key] = await redis.get(key)
+            elif kind == "hash":
+                out[key] = await redis.hgetall(key)
+        return out
+
+    async def test_replay_returns_first_admission_without_side_effects(
+        self, ac: AdmissionController, redis: Redis
+    ) -> None:
+        # r1 holds one slot: the first admit takes it, so a re-run without the
+        # guard would see r1 full and admit to r2 instead.
+        cands = _candidates("r1", "r2", concurrency=1)
+        first = await _sticky_admit(ac, "req-1", candidates=cands)
+        before = await self._snapshot(redis)
+
+        replay = await _sticky_admit(ac, "req-1", candidates=cands)
+
+        assert replay == first
+        assert replay.sticky is StickyOutcome.NEW
+        assert await self._snapshot(redis) == before
+
+    async def test_replay_at_user_concurrency_limit_is_not_rejected(
+        self, ac: AdmissionController
+    ) -> None:
+        for i in range(QUOTA.max_user_concurrency):
+            assert (await _admit(ac, f"req-{i}")).admitted
+        last = f"req-{QUOTA.max_user_concurrency - 1}"
+        assert (await _admit(ac, last)).admitted
+        assert not (await _admit(ac, "req-new")).admitted
+
+    async def test_readmit_after_settle_is_a_fresh_admission(
+        self, ac: AdmissionController, redis: Redis
+    ) -> None:
+        """Failover settles first, so re-admitting the same id goes through."""
+        first = await _admit(ac, "req-1")
+        assert first.backend_id == "r1"
+        await ac.settle(
+            "req-1", actual_tokens=0, model_name=MODEL, user_id=USER, backend_id="r1"
+        )
+        again = await _admit(
+            ac, "req-1", candidates=_candidates("r2"), charge_request=False
+        )
+        assert again.backend_id == "r2"
+        assert await redis.zcard(Keys.backend_inflight(MODEL, "r2")) == 1
+        assert await redis.zcard(Keys.backend_inflight(MODEL, "r1")) == 0
 
 
 # ---------------------------------------------------------------------------

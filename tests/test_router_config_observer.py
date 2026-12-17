@@ -83,6 +83,8 @@ async def test_subscriber_receives_published_config(redis: Redis) -> None:
 
     async def _collect() -> None:
         async for cfg in RouterConfig.subscribe(redis):
+            if cfg.version == 0:
+                continue  # the resync on subscribing, before any publish
             received.append(cfg)
             break
 

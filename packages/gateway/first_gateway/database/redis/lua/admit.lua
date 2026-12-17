@@ -24,6 +24,14 @@
 -- ARGV[11] sticky_ttl_sec (0 disables sticky sessions; KEYS[8] is untouched)
 -- ARGV[12..] candidate triples: backend_id, max_backend_concurrency, cooldown_threshold
 --
+-- Idempotent per request_id: if the reservation already exists, this is a
+-- replay (the Redis client retries a call whose reply was lost to a dropped
+-- connection), so the original admission is returned unchanged.  Re-running
+-- would charge the quotas twice, or could reject the request on its own
+-- inflight slot, or admit it to a second backend whose inflight ZSET member
+-- would then leak until the orphan repair.  Callers settle a request before
+-- re-admitting it to another backend, so a live reservation is always a replay.
+--
 -- Sticky sessions are best effort: the session's backend is tried first if it
 -- is still a candidate, then the router order as usual.  Every admit points
 -- the session at the chosen backend and renews its TTL.
@@ -57,6 +65,14 @@ local requests_per_sec     = tonumber(ARGV[8])
 local burst_requests       = tonumber(ARGV[9])
 local lease_sec            = tonumber(ARGV[10])
 local sticky_ttl_sec       = tonumber(ARGV[11])
+
+local existing = redis.call('GET', reservation_key)
+if existing then
+  local ok, prev = pcall(cjson.decode, existing)
+  if ok and type(prev) == 'table' and prev.backend_id then
+    return {1, prev.backend_id, prev.sticky or 'off'}
+  end
+end
 
 local time = redis.call('TIME')
 local now = tonumber(time[1]) + tonumber(time[2]) / 1e6
@@ -198,6 +214,7 @@ local row = cjson.encode({
   admit_ts       = now,
   tokens_per_sec = tokens_per_sec,
   burst_tokens   = burst_tokens,
+  sticky         = sticky,
 })
 redis.call('SET', reservation_key, row)
 redis.call('ZADD', deadlines_key, now + lease_sec, request_id)

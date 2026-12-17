@@ -14,8 +14,11 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from redis import exceptions as redis_errors
 from redis.asyncio import BlockingConnectionPool
 from redis.asyncio import Redis as AsyncRedis
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialWithJitterBackoff
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -213,6 +216,17 @@ class Settings(BaseSettings):
     # waits up to `redis_pool_timeout` seconds for a free connection instead.
     redis_max_connections: int = 512
     redis_pool_timeout: float = 5.0
+    # Ride out a Redis restart (e.g. an image upgrade) instead of failing
+    # requests: a command that hits a dropped connection, a refused connect, or
+    # a server still LOADING its RDB is retried on a fresh connection. With
+    # full-jitter backoff min(cap, U(0,1) * base * 2^n), 10 retries cover about
+    # 12-20 s (median 17 s) before the error surfaces. See build_redis.
+    redis_retries: int = 10
+    redis_retry_backoff_base: float = 0.1
+    redis_retry_backoff_cap: float = 3.0
+    # PING a pooled connection before use if it has been idle this long, so a
+    # socket to a restarted server fails on the PING, not on the command.
+    redis_health_check_interval: float = 10.0
     # The apiserver exits when its event loop has not run for this many
     # seconds, so the container restarts (apiserver/loop_watchdog.py). 0: off.
     loop_watchdog_timeout: float = 40.0
@@ -262,12 +276,33 @@ class Settings(BaseSettings):
         )
 
     def build_redis(self) -> AsyncRedis:
-        """A Redis client whose pool waits for a free connection when full."""
+        """A Redis client whose pool waits for a free connection when full, and
+        whose commands retry through a Redis restart.
+
+        Retrying a command whose reply was lost runs it twice; the hot-path
+        Lua scripts are idempotent per request_id (see database/redis/lua).
+        Pub/sub connections reconnect and resubscribe under the same policy.
+        """
         pool = BlockingConnectionPool.from_url(
             self.redis_url,
             max_connections=self.redis_max_connections,
             timeout=self.redis_pool_timeout,
             decode_responses=True,
+            retry=Retry(
+                ExponentialWithJitterBackoff(
+                    base=self.redis_retry_backoff_base,
+                    cap=self.redis_retry_backoff_cap,
+                ),
+                retries=self.redis_retries,
+                # BusyLoadingError subclasses ConnectionError; listed so a
+                # server returning LOADING stays retried if that ever changes.
+                supported_errors=(
+                    redis_errors.ConnectionError,
+                    redis_errors.TimeoutError,
+                    redis_errors.BusyLoadingError,
+                ),
+            ),
+            health_check_interval=self.redis_health_check_interval,
         )
         return AsyncRedis.from_pool(pool)  # aclose() also closes the pool
 

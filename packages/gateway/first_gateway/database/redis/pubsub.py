@@ -23,6 +23,15 @@ class RedisPubSub:
         await self.client.publish(channel.value, message)
 
     async def subscribe(self, *channels: Channel) -> AsyncIterator[tuple[Channel, str]]:
+        """Yield (channel, message) for each message published to `channels`.
+
+        Also yields (channel, "") each time a channel's subscription is
+        (re)confirmed: once at the start, and again after the client's retry
+        policy reconnects and resubscribes a dropped connection (e.g. a Redis
+        restart). Messages published while disconnected are lost, so consumers
+        must treat every yield as "state may have changed" and re-read it,
+        never as a delta.
+        """
         pubsub = self.client.pubsub()
         await pubsub.subscribe(*(s.value for s in channels))
         try:
@@ -30,9 +39,12 @@ class RedisPubSub:
             # with the default socket_timeout (5s) on a quiet connection.
             while True:
                 event = await pubsub.get_message(timeout=30.0)
-                if event is None or event.get("type") != "message":
+                if event is None:
                     continue
-                yield Channel(event["channel"]), event["data"]
+                if event.get("type") == "subscribe":
+                    yield Channel(event["channel"]), ""
+                elif event.get("type") == "message":
+                    yield Channel(event["channel"]), event["data"]
         finally:
             await pubsub.aclose()  # type: ignore[no-untyped-call]
 
