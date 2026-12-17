@@ -10,7 +10,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    # Secrets are scoped per service (docs/deployment/docker.md, "Environment
+    # Secrets are scoped per service (docs/admin-guide.md, "Environment
     # files"): the internet-facing gateway gets no credential that can submit
     # work to a cluster, and refuses to start if handed one.
     env_file:
@@ -288,7 +288,7 @@ services:
     restart: unless-stopped
     logging: *logging
 
-  # --- Log shipping (docs/deployment/log-shipping.md) --------------------------
+  # --- Log shipping (docs/admin-guide.md, "Log shipping") -----------
   # Off unless the `log-shipping` profile is on (COMPOSE_PROFILES in .env).
   # The environment overlays add each service's data volume.
 
@@ -401,7 +401,7 @@ volumes:
 #   pki/upstream/<set>/{ca.crt,client.crt,client.key}
 # It appears at /run/secrets/upstream/<set>/ in inference-gateway,
 # controller-manager and prometheus; reference those paths in the spec's
-# `mtls` field. Ownership: see docs/deployment/docker.md.
+# `mtls` field. Ownership: see docs/admin-guide.md.
 secrets:
   pilot_ca:
     file: ../pki/ca.crt

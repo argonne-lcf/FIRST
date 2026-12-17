@@ -14,7 +14,7 @@ services:
     image: nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
     # nobody, like Prometheus: it serves Prometheus's own server identity, so
     # it reads the same key, owned by 65534 or, as on the VMs, readable by
-    # group 900 (docs/deployment/docker.md).
+    # group 900 (docs/admin-guide.md).
     user: "65534:65534"
     group_add:
       - "900"

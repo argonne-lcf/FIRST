@@ -1,5 +1,7 @@
 # ALCF Inference Service Usage Accounting
 
+> **Status: proposal.** Nothing here is implemented yet. The current system enforces per-user rate limits only; see the [Admin's Guide](../admin-guide.md#models).
+
 The facility hosts a dynamic catalog of models across four heterogeneous clusters. Users receive allocations through a merit process.
 
 A naive token-based allocation scheme is fundamentally unusable for capacity planning, because the cost of a token varies by orders of magnitude depending on the model and workload.  Awarding a project "50 million tokens" is analogous to awarding "1000 simulations" on Aurora: the unit is ambiguous with respect to the amount of consumed compute.

@@ -68,29 +68,9 @@ plugins:
 
 nav:
   - Home: index.md
-  - Getting Started:
-      - Developer Guide: getting-started/developer.md
-  - Architecture:
-      - Motivation: architecture/motivation.md
-      - Project Layout: architecture/project-layout.md
-      - Control / Data Plane: architecture/control-data-plane.md
-      - Request Routing: architecture/request-routing.md
-      - Transport (HTTP client / NGINX): architecture/nginx-httpx.md
-      - Pilot Job System: architecture/pilot-system.md
-      - Declarative Configuration: architecture/declarative-config.md
-      - Data Model: architecture/data-model.md
-      - Controller Framework: architecture/controllers.md
-      - Structured Logging & ClickHouse: architecture/structured-logging-clickhouse.md
-  - Packages:
-      - Gateway: packages/gateway.md
-      - Pilot: packages/pilot.md
-      - Client SDK: packages/client.md
-      - Certificate Manager: packages/certmanager.md
-  - Deployment:
-      - Docker: deployment/docker.md
-      - Database Migrations: deployment/database.md
-      - Log Shipping: deployment/log-shipping.md
-  - Security:
-      - "F-01: Control-Plane mTLS": security/control-plane-mtls-response.md
-      - "F-01: Hardening Plan": security/control-plane-mtls-hardening-plan.md
-  - Roadmap: roadmap.md
+  - User's Guide: user-guide.md
+  - Admin's Guide: admin-guide.md
+  - Developer's Guide: developer-guide.md
+  - Reference:
+      - "Appendix: v1 and the migration to v2": appendix-v1-migration.md
+      - "Proposal: Usage Accounting": proposals/usage-accounting.md

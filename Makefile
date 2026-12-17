@@ -110,7 +110,7 @@ attach-tunnel:
 # --- Production ---------------------------------------------------------------
 
 # Log shipping and the analytics Prometheus proxy are part of prod
-# (docs/deployment/log-shipping.md, docs/deployment/docker.md).
+# (docs/admin-guide.md, "Log shipping").
 PROD_COMPOSE=COMPOSE_PROFILES=log-shipping COMPOSE_FILE=deploy/compose.yaml:deploy/compose.analytics.yaml:deploy/compose.prod.yaml
 
 # One-time: create the external prod data volumes. `docker compose down -v`
@@ -135,7 +135,7 @@ prod-down:
 	$(PROD_COMPOSE) docker compose down
 
 # Migrations run as the database owner (.env.secret.migration), in the gateway
-# image; the services connect as their own roles (docs/deployment/database.md).
+# image; the services connect as their own roles (docs/admin-guide.md, "Database roles").
 migrate:
 	./scripts/db-as-owner.sh docker compose run --rm -e FIRST_DB_URL inference-gateway \
 		.venv/bin/alembic -c packages/gateway/first_gateway/database/alembic.ini upgrade head

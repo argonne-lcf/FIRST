@@ -17,7 +17,7 @@
 # Old containers are removed only once Vector has read their logs to the end,
 # because removing a container deletes its log files.
 #
-# One-time host setup: docs/deployment/docker.md, "Rolling out the gateway".
+# One-time host setup: docs/admin-guide.md, "Rolling out the gateway".
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -255,10 +255,10 @@ migrate_if_needed() {
 
 exec 9<"$0"
 flock -n 9 || die "another rollout is running"
-[[ -f .env && -f $SERVERS_FILE ]] || die "needs .env and $SERVERS_FILE (see docs/deployment/docker.md)"
-[[ -f .env.secret.migration ]] || die "needs .env.secret.migration, the database owner's URL for migrations (see docs/deployment/database.md)"
+[[ -f .env && -f $SERVERS_FILE ]] || die "needs .env and $SERVERS_FILE (see docs/admin-guide.md)"
+[[ -f .env.secret.migration ]] || die "needs .env.secret.migration, the database owner's URL for migrations (see docs/admin-guide.md, Database roles)"
 cmp -s scripts/first-nginx-switch "$NGINX_SWITCH" ||
-	die "$NGINX_SWITCH is missing or out of date; reinstall it (see docs/deployment/docker.md)"
+	die "$NGINX_SWITCH is missing or out of date; reinstall it (see docs/admin-guide.md)"
 old=$(serving_range)
 new=$(wanted_range "$old")
 sudo -n "$NGINX_SWITCH" check "$old" "$new" ||

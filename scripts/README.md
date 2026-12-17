@@ -6,11 +6,11 @@ against a live stack. Backup destinations are configurable via `BACKUP_DIR`
 
 | Script | What it does | Make target |
 | --- | --- | --- |
-| `prod-rollout.sh` | Release a new gateway image in prod with no downtime and no lost logs ([docs](../docs/deployment/docker.md#rolling-out-the-gateway)) | `make prod-rollout` |
+| `prod-rollout.sh` | Release a new gateway image in prod with no downtime and no lost logs ([docs](../docs/admin-guide.md#rolling-out-the-gateway)) | `make prod-rollout` |
 | `first-nginx-switch` | The root-only nginx step of `prod-rollout.sh`; runs from a root-owned copy in `/usr/local/sbin` | — |
 | `pg-backup.sh` | `pg_dump` the database to a gzipped SQL file, keep last N | `make db-backup` |
 | `prom-snapshot.sh` | Snapshot the Prometheus TSDB to a tarball, keep last N | `make prom-snapshot` |
-| `verify-log-shipping.sh` | End-to-end check that logs and large bodies reach S3 and ClickHouse ([docs](../docs/deployment/log-shipping.md)) | — |
+| `verify-log-shipping.sh` | End-to-end check that logs and large bodies reach S3 and ClickHouse ([docs](../docs/admin-guide.md#log-shipping)) | — |
 | `export_admin_openapi.py` | Write the admin API OpenAPI schema from the app, no stack needed (feeds the admin console SDK) | `make admin-sdk` |
 | `gateway_error_miner.py` | Triage recent gateway errors: failed requests rolled up by window/user/model/deployment/code, with their deduplicated warnings and condensed tracebacks | — |
 | `dozzle.sh` | Throwaway browser log viewer for the dev stack (not in compose) | — |
@@ -20,7 +20,7 @@ against a live stack. Backup destinations are configurable via `BACKUP_DIR`
 
 Compose helpers pick up the stack selected by `COMPOSE_FILE` (set in `.env`), so
 the same commands work for dev and prod. The auth parity checker takes explicit
-inputs instead; see the [cutover checklist](../docs/deployment/docker.md#v1-to-v2-auth-cutover-gate).
+inputs instead; see the [v1 appendix](../docs/appendix-v1-migration.md#authentication-settings).
 
 ## Backups
 

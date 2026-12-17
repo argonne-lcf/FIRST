@@ -79,4 +79,4 @@ scrape_configs:
   #     key_file: /run/secrets/upstream/<set>/client.key
 
   # Minerva compute jobs are a single site-local scrape fragment.
-  # See docs/minerva-login-gateway-monitoring.md before upgrading.
+  # See docs/admin-guide.md, "Minerva monitoring", before upgrading.

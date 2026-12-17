@@ -16,6 +16,14 @@ uvx alcf-ai models ls
 uvx alcf-ai chat -m openai/gpt-oss-120b "How do I know Pi is irrational? Be concise."
 ```
 
+**Contents:**
+[Command line usage](#command-line-usage) ·
+[Data staging](#data-staging) ·
+[Coding agents](#coding-agents) ·
+[SDK usage](#sdk-usage) ·
+[Calling the HTTP API directly](#calling-the-http-api-directly) ·
+[Using an alternate service URL](#using-an-alternate-service-url)
+
 ## Command line usage
 
 ### Auth
@@ -329,23 +337,6 @@ uvx alcf-ai@latest version
 
 ## SDK usage
 
-The HTTP client allows 900 seconds of inactivity per response read, including
-silent model prefill; connect, write and connection-pool waits remain 10 seconds.
-This is not a total request deadline. The CLI's `chat --timeout` controls how
-long to wait through a **cold start**, not this HTTP read limit. If configuring
-the HTTP timeout explicitly, use the supported constructor argument:
-
-```python
-from httpx import Timeout
-from alcf_ai import InferenceClient
-
-client = InferenceClient(timeout=Timeout(10.0, read=900.0))
-```
-
-A gateway, proxy or another SDK can still impose a shorter timeout. One measured
-655-second prefill fits this budget; concurrent long prefills need separate
-qualification and are not guaranteed to finish prefill before it expires.
-
 ```bash
 uv run --with alcf-ai python
 ```
@@ -452,6 +443,85 @@ oai.chat.completions.create(model="openai/gpt-oss-120b", messages=[...])
 anthropic = client.anthropic   # requires `pip install anthropic`
 anthropic.messages.create(model="openai/gpt-oss-120b", max_tokens=64, messages=[...])
 ```
+
+### Timeouts
+
+The client allows 900 seconds of inactivity per response read, which covers a
+long silent prefill on a large prompt. It is not a limit on the whole request:
+a stream that keeps producing tokens may run as long as it needs. Connecting
+and sending time out after 10 seconds. To change these, pass an `httpx`
+timeout:
+
+```python
+from httpx import Timeout
+client = InferenceClient(timeout=Timeout(10.0, read=900.0))
+```
+
+The CLI's `chat --timeout` is different: it controls how long to wait through a
+**cold start**. If you call the gateway through another SDK or proxy, give it a
+similarly long read timeout.
+
+## Calling the HTTP API directly
+
+Any HTTP client or official SDK works with the gateway. Authenticate with a
+bearer token from `alcf-tokens get-token inference`. Tokens expire, so fetch a
+fresh one rather than storing it.
+
+| Base URL | Use |
+|---|---|
+| `https://inference-api.alcf.anl.gov/api/federated/v1` | Inference. The gateway chooses among every deployment of the model you name. |
+| `https://inference-api.alcf.anl.gov/api/deployments/{deployment}/v1` | Inference pinned to one deployment. Write the deployment name with `/` replaced by `~`, for example `sophia~openai~gpt-oss-120b`. |
+| `https://inference-api.alcf.anl.gov/api/catalog/v1` | The catalog: `models`, `deployments/pilot`, `deployments/static`, `clusters`, `access-groups` |
+
+Point an official SDK at an inference URL. The OpenAI SDK takes the URL as
+shown. The Anthropic SDK adds `/v1/messages` itself, so leave off the final
+`/v1`:
+
+```python
+from openai import OpenAI
+oai = OpenAI(base_url="https://inference-api.alcf.anl.gov/api/federated/v1", api_key=token)
+
+from anthropic import Anthropic
+claude = Anthropic(base_url="https://inference-api.alcf.anl.gov/api/federated", auth_token=token)
+```
+
+The inference endpoints are `chat/completions`, `responses`, `messages`,
+`embeddings`, and `models`, plus task endpoints such as
+`promptable-segmentation` for task models. Which ones a model supports is shown
+by `alcf-ai models get`. Requests and responses are passed to and from the
+model server unchanged, so each API behaves as its official documentation
+describes.
+
+**Sessions.** Send `X-ALCF-Session-ID` with the same value on related requests,
+such as the turns of one agent session. On models configured for it, the
+gateway then prefers to send them to the same backend, which can reuse its
+prompt cache.
+
+**Status codes:**
+
+| Status | Meaning | What to do |
+|---|---|---|
+| 401 / 403 | Missing or expired token, or no access to this model | Refresh your login; check `alcf-ai access-groups ls` |
+| 404 | No such model or deployment | Check `alcf-ai models ls` |
+| 410 | The model, or this deployment of it, was retired | `error.info` may name a replacement model and base URL |
+| 413 | The request body is over 20 MB | Send large inputs through [data staging](#data-staging) instead of inline |
+| 429 + `Retry-After` | You exceeded your rate or concurrency limit for this model | Wait `Retry-After` seconds. Limits are per user and per model (`alcf-ai models get`). |
+| 429 "from your IP address" | Too many requests per second from one address | Slow down; this limit is site-wide, not per model |
+| 503 + `Retry-After` | The model is starting (cold start) or fully busy | Retry after the delay. During a cold start `error.info.startup_eta_sec` estimates when it will be ready. |
+| 503 with a maintenance message | The cluster, or the whole service, is down for maintenance | `alcf-ai clusters ls` shows each cluster's notice. Federated requests still reach the model on other clusters. |
+| 503, no `Retry-After` | Nothing serves the model and none can start now (`startup_blocked`; reasons in `error.info`) | Retrying soon will not help; try another model or ask the administrators |
+| 502 / 504 | The model failed, or timed out, on every attempt | Retry later; report it if it persists |
+| 500 | A gateway error | Report it, quoting `error.error_id` from the response body |
+
+Stock OpenAI and Anthropic SDKs honor `Retry-After` on their own. Model
+servers' own 4xx errors (for example, a prompt longer than the context window)
+are returned unchanged.
+
+**Legacy v1 routes.** For clients written against FIRST v1, the gateway still
+serves the old `/resource_server/{cluster}/{framework}/v1/...` routes. They are
+deprecated; move to the `/api` routes above. The
+[v1 appendix](https://github.com/argonne-lcf/FIRST/blob/firstv2/docs/appendix-v1-migration.md)
+maps each old route to its replacement.
 
 ## Using an alternate service URL
 

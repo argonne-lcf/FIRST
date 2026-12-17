@@ -1,6 +1,6 @@
 # Vector: settings and sinks shared by every log pipeline (v2.yaml). Vector
 # loads every *.yaml in this directory; see
-# docs/deployment/log-shipping.md.
+# docs/admin-guide.md ("Log shipping").
 #
 # Each pipeline file provides:
 #   lines_<version>  one event per raw log line, and an S3 sink that archives

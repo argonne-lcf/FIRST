@@ -41,7 +41,7 @@ def assert_gateway_secret_scope(settings: Settings) -> None:
             "Refusing to start the gateway: it must not hold cluster credentials, "
             f"but these are configured: {'; '.join(present)}. They belong to "
             "controller-manager only (.env.secret.controller); see "
-            "docs/deployment/docker.md."
+            "docs/admin-guide.md."
         )
 
 

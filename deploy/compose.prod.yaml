@@ -9,7 +9,7 @@
 #     Create them once with `make prod-init`.
 #   - Prod env (.env.prod, non-secret) + per-service secrets on the host:
 #     .env.secret.gateway, .env.secret.controller, .env.secret.postgres
-#     (docs/deployment/docker.md, "Environment files").
+#     (docs/admin-guide.md, "Environment files").
 
 services:
   inference-gateway:

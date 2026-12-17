@@ -2,7 +2,7 @@
 check_log_shipping: are the gateway's logs leaving the VM?
 
 Local disk is only a buffer for structured logs and large prompt bodies (see
-docs/deployment/log-shipping.md). This check warns while there is still time to
+docs/admin-guide.md ("Log shipping")). This check warns while there is still time to
 fix a stalled shipper, before the buffer overflows or old data is deleted.
 
 It reads two things, and judges them with the rules in this file:

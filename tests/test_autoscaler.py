@@ -638,7 +638,7 @@ def test_scale_up_clears_pending_candidates() -> None:
 
 
 # ---------------------------------------------------------------------------
-# scale-down sustain — the worked example from controllers.md
+# scale-down sustain
 # ---------------------------------------------------------------------------
 
 

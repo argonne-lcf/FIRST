@@ -5,7 +5,7 @@
 # The base is pinned by digest, so its Debian packages change only when the pin
 # does. The runtime stage applies Debian's security updates on top, but Docker
 # caches that layer: rebuild without the cache on a schedule, and refresh the
-# pins (docs/deployment/docker.md, "Keeping images patched").
+# pins (docs/admin-guide.md, "Keeping images patched").
 
 # --- Build --------------------------------------------------------------------
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build

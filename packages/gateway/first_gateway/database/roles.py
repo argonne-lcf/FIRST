@@ -12,7 +12,7 @@ Reads, from the environment:
 
 Each service's URL stays the one source of its password: this copies it into
 Postgres. Idempotent; run it again after changing a password. In prod use
-`make db-roles` (docs/deployment/database.md).
+`make db-roles` (docs/admin-guide.md, "Database roles").
 """
 
 import os
