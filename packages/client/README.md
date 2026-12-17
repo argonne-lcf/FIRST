@@ -520,7 +520,7 @@ are returned unchanged.
 **Legacy v1 routes.** For clients written against FIRST v1, the gateway still
 serves the old `/resource_server/{cluster}/{framework}/v1/...` routes. They are
 deprecated; move to the `/api` routes above. The
-[v1 appendix](https://github.com/argonne-lcf/FIRST/blob/firstv2/docs/appendix-v1-migration.md)
+[v1 appendix](https://github.com/argonne-lcf/FIRST/blob/main/docs/appendix-v1-migration.md)
 maps each old route to its replacement.
 
 ## Using an alternate service URL

@@ -170,7 +170,7 @@ hosted separately by FIRST-analytics.
 
 ## Using the API
 
-Against the ALCF deployment, with the [`alcf-ai`](https://github.com/argonne-lcf/FIRST/tree/firstv2/packages/client) client:
+Against the ALCF deployment, with the [`alcf-ai`](https://github.com/argonne-lcf/FIRST/tree/main/packages/client) client:
 
 ```bash
 uvx alcf-tokens login          # Globus login
@@ -196,12 +196,12 @@ stream = client.chat.completions.create(
 
 ## Documentation
 
-The v2 documentation lives in [`docs/` on the `firstv2` branch](https://github.com/argonne-lcf/FIRST/tree/firstv2/docs):
+The v2 documentation lives in [`docs/`](https://github.com/argonne-lcf/FIRST/tree/main/docs):
 
-- **[User's Guide](https://github.com/argonne-lcf/FIRST/blob/firstv2/packages/client/README.md):** using the service as a client: the `alcf-ai` CLI and SDK, coding agents, task models, and the HTTP API.
-- **[Admin's Guide](https://github.com/argonne-lcf/FIRST/blob/firstv2/docs/admin-guide.md):** deploying and operating the gateway, managing the model catalog, certificates, and monitoring.
-- **[Developer's Guide](https://github.com/argonne-lcf/FIRST/blob/firstv2/docs/developer-guide.md):** the architecture and concepts behind the codebase, and local development.
-- **[Appendix: v1 and the migration to v2](https://github.com/argonne-lcf/FIRST/blob/firstv2/docs/appendix-v1-migration.md):** legacy routes and history.
+- **[User's Guide](https://github.com/argonne-lcf/FIRST/blob/main/packages/client/README.md):** using the service as a client: the `alcf-ai` CLI and SDK, coding agents, task models, and the HTTP API.
+- **[Admin's Guide](https://github.com/argonne-lcf/FIRST/blob/main/docs/admin-guide.md):** deploying and operating the gateway, managing the model catalog, certificates, and monitoring.
+- **[Developer's Guide](https://github.com/argonne-lcf/FIRST/blob/main/docs/developer-guide.md):** the architecture and concepts behind the codebase, and local development.
+- **[Appendix: v1 and the migration to v2](https://github.com/argonne-lcf/FIRST/blob/main/docs/appendix-v1-migration.md):** legacy routes and history.
 
 Documentation for v1, the code currently on `main`, is at [argonne-lcf.github.io/FIRST](https://argonne-lcf.github.io/FIRST/): [Administrator Guide](https://argonne-lcf.github.io/FIRST/admin-guide/) · [User Guide](https://argonne-lcf.github.io/FIRST/user-guide/) · [Example Deployment](https://github.com/argonne-lcf/inference-endpoints).
 

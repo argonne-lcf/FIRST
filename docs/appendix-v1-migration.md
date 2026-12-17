@@ -97,5 +97,5 @@ configuration without printing any values.
 
 ## v1 documentation
 
-v1's code is on `main`, and its documentation is at
+v1's code is on the archived `v1` branch, and its documentation is at
 [argonne-lcf.github.io/FIRST](https://argonne-lcf.github.io/FIRST/).

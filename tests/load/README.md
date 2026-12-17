@@ -1,6 +1,6 @@
 # Load tests: V1 vs V2
 
-A closed-loop load generator for comparing the V1 (`main`) and V2 (`firstv2`)
+A closed-loop load generator for comparing the V1 (`v1`) and V2 (`main`)
 gateways. It never runs as part of `make test`.
 
 The planned V1-vs-V2 campaign (which runs, in what order, and the report they

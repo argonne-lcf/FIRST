@@ -3,7 +3,7 @@
 This guide covers running FIRST in production: installing the gateway stack,
 releasing new versions, managing the model catalog, certificates, monitoring,
 and troubleshooting. It assumes you know the concepts in the
-[root README](https://github.com/argonne-lcf/FIRST/blob/firstv2/README.md).
+[root README](https://github.com/argonne-lcf/FIRST/blob/main/README.md).
 How the code works is covered in the [Developer's Guide](developer-guide.md),
 and how clients use the service in the [User's Guide](user-guide.md).
 

@@ -2,7 +2,7 @@
 
 This guide explains how FIRST is built: the concepts, the main components, and
 the design ideas you need to work on the codebase. It assumes you have read the
-[root README](https://github.com/argonne-lcf/FIRST/blob/firstv2/README.md),
+[root README](https://github.com/argonne-lcf/FIRST/blob/main/README.md),
 which gives the one-page overview of the system.
 
 - Running and operating a deployment is covered in the [Admin's Guide](admin-guide.md).

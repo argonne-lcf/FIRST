@@ -6,7 +6,7 @@ Runs against the local Redis (make db-up) and FLUSHES IT: never point it at a
 shared instance.
 
     uv run python scripts/bench_admit.py
-    uv run python scripts/bench_admit.py --baseline-ref firstv2   # + pre-sticky script
+    uv run python scripts/bench_admit.py --baseline-ref 62129f0a^   # + pre-sticky script (#426)
 
 `usec/call` is Redis' own INFO commandstats figure for EVALSHA, measured over
 the admit phase only (settles run afterwards, outside the measurement).  On the
