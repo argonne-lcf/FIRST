@@ -5,12 +5,14 @@ Fixtures for exercising the alcf-ai SDK/CLI against a fake gateway served by
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 import httpx
 import pytest
 
 from alcf_ai import InferenceClient
+from alcf_ai.transfer import StagingHttps
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -251,3 +253,67 @@ def sdk_client(gateway: FakeGateway) -> InferenceClient:
         transport=httpx.MockTransport(gateway),
         auth=None,
     )
+
+
+# --- Data staging ---------------------------------------------------------------
+
+STAGING_AREA = {
+    "collection_id": "coll",
+    "path": "/user-staging/u1/",
+    "acl_rule_id": "r",
+    "principal": "u1",
+}
+
+
+class FakeStagingHttps(StagingHttps):
+    """
+    In-memory staging collection behind the HTTPS mover: only the primitive
+    calls (mkdir, ls, put, get) are faked, so directory creation and walking
+    run the real code.  Like the real server, a PUT into a missing directory
+    fails.
+    """
+
+    def __init__(self, collection_id: str = "coll") -> None:
+        self.collection_id = collection_id
+        self.dirs = {PurePosixPath(STAGING_AREA["path"])}
+        self.files: dict[PurePosixPath, bytes] = {}
+        self.mkdir_calls: list[PurePosixPath] = []
+
+    def mkdir(self, remote: PurePosixPath) -> None:
+        assert remote.parent in self.dirs, f"parent of {remote} does not exist"
+        self.mkdir_calls.append(remote)
+        self.dirs.add(remote)
+
+    def ls(self, remote: PurePosixPath) -> list[dict[str, Any]]:
+        return [
+            {"name": d.name, "type": "dir", "size": 0}
+            for d in self.dirs
+            if d.parent == remote and d != remote
+        ] + [
+            {"name": f.name, "type": "file", "size": len(data)}
+            for f, data in self.files.items()
+            if f.parent == remote
+        ]
+
+    def put(self, local: Path, remote: PurePosixPath) -> int:
+        assert remote.parent in self.dirs, f"No such directory: {remote.parent}"
+        self.files[remote] = local.read_bytes()
+        return len(self.files[remote])
+
+    def get(self, remote: PurePosixPath, local: Path) -> int:
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(self.files[remote])
+        return len(self.files[remote])
+
+
+@pytest.fixture
+def staging_https(
+    gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> FakeStagingHttps:
+    """Serve the staging area from the fake gateway and an in-memory collection."""
+    from alcf_ai import staging as staging_module
+
+    gateway.routes["PUT /api/data/v1/staging"] = httpx.Response(200, json=STAGING_AREA)
+    fake = FakeStagingHttps()
+    monkeypatch.setattr(staging_module, "StagingHttps", lambda _collection_id: fake)
+    return fake

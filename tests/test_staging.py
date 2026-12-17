@@ -5,11 +5,13 @@ The Globus TransferClient is mocked.
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Callable
 
 import httpx
 import pytest
-from globus_sdk import TransferClient
+import requests
+from globus_sdk import NetworkError, TransferAPIError, TransferClient
 
 from first_gateway.services import staging
 
@@ -198,3 +200,63 @@ async def test_staging_route_503_without_staging_client(
         resp = await client.put(path, headers=auth_header(USER_TOKEN))
         assert resp.status_code == 503, resp.text
         assert "FIRST_DATA_STAGING_CLIENT_ID" in resp.text
+
+
+def _transfer_api_error(status: int) -> TransferAPIError:
+    response = requests.Response()
+    response.status_code = status
+    response.headers["Content-Type"] = "application/json"
+    response._content = json.dumps(
+        {"code": "EndpointError", "message": "The operation timed out"}
+    ).encode()
+    response.request = requests.Request(
+        "POST", "https://transfer.api.globus.org/v0.10/operation/x/mkdir"
+    ).prepare()
+    return TransferAPIError(response)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(lambda: _transfer_api_error(502), id="endpoint-error"),
+        pytest.param(lambda: NetworkError("timed out", Exception()), id="network"),
+    ],
+)
+async def test_staging_route_503_when_globus_unreachable(
+    staging_collection: str,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Callable[[], Exception],
+) -> None:
+    """Transient Globus failures are a retryable 503, not a 500."""
+    tc = _FakeTransferClient(existing_dir=False, existing_rule=False)
+
+    def unreachable(collection_id: str, path: str) -> None:
+        raise error()
+
+    tc.operation_mkdir = unreachable  # type: ignore[method-assign]
+    monkeypatch.setattr(staging, "get_transfer_client", lambda _state: tc)
+
+    resp = await client.put("/api/data/v1/staging", headers=auth_header(USER_TOKEN))
+    assert resp.status_code == 503, resp.text
+    assert resp.headers["Retry-After"] == str(staging.STAGING_RETRY_AFTER_SEC)
+    assert resp.json()["error"]["code"] == "service_unavailable"
+
+
+async def test_staging_route_globus_4xx_is_not_retryable(
+    staging_collection: str,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Globus 4xx means the gateway is misconfigured: retrying will not help."""
+    tc = _FakeTransferClient(existing_dir=False, existing_rule=False)
+
+    def forbidden(collection_id: str, path: str) -> None:
+        raise _transfer_api_error(403)
+
+    tc.operation_mkdir = forbidden  # type: ignore[method-assign]
+    monkeypatch.setattr(staging, "get_transfer_client", lambda _state: tc)
+
+    # Not converted to a FirstError: it reaches the uncaught-error handler (500).
+    with pytest.raises(TransferAPIError):
+        await client.put("/api/data/v1/staging", headers=auth_header(USER_TOKEN))

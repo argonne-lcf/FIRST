@@ -2,6 +2,7 @@ import logging
 import sys
 from typing import Any
 
+import globus_sdk
 import httpx
 import typer
 from alcf_tokens.auth import AuthError
@@ -26,6 +27,7 @@ from .commands.catalog import (
 from .commands.chat import chat, embed
 from .commands.dinov3 import cli as dinov3_cli
 from .commands.sam3 import cli as sam3_cli
+from .commands.staging import cli as staging_cli
 from .commands.whoami import whoami
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,9 @@ for _name, _sub, _help in [
     cli.add_typer(_sub, name=_name, help=_help)
     # Singular alias (e.g. `alcf-ai model ls`), hidden from --help.
     cli.add_typer(_sub, name=_name.removesuffix("s"), hidden=True)
+cli.add_typer(
+    staging_cli, name="staging", help="Move data in and out of your staging area"
+)
 cli.add_typer(sam3_cli, name="sam3", help="SAM3 promptable image segmentation")
 cli.add_typer(
     dinov3_cli, name="dinov3", help="DINOv3 semantic segmentation of image folders"
@@ -122,6 +127,9 @@ def main() -> None:
         cli()
     except FirstError as exc:
         _print_error(f"Error ({exc.status_code})", str(exc), info=exc.info or None)
+        sys.exit(1)
+    except globus_sdk.GlobusAPIError as exc:
+        _print_error(f"Globus Error ({exc.http_status})", f"{exc.code}: {exc.message}")
         sys.exit(1)
     except httpx.HTTPError as exc:
         _print_error("HTTP Error", f"{type(exc).__name__}: {exc}")

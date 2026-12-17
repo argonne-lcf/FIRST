@@ -8,7 +8,8 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Protocol, Sequence, TypeVar
+from pathlib import Path
+from typing import Annotated, Any, Callable, Protocol, Sequence, TypeVar
 
 import typer
 from pydantic import BaseModel
@@ -31,6 +32,40 @@ console = Console()
 err_console = Console(stderr=True)
 
 JsonFlag = typer.Option(False, "--json", help="Print raw JSON instead of a table.")
+
+
+# --- Data staging options shared by the task-model and staging commands ---------
+
+FromCollectionOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--from-collection-id",
+        help="Globus collection to transfer the input from (e.g. your Globus "
+        "Connect Personal or institutional collection). Default: upload from "
+        "this machine over HTTPS.",
+    ),
+]
+ToCollectionOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--to-collection-id",
+        help="Globus collection to transfer results to. Default: the "
+        "--from-collection-id collection if given, else download to this "
+        "machine over HTTPS.",
+    ),
+]
+
+
+def source_path(path: Path, collection_id: str | None) -> Path:
+    """
+    Where the input lives: a local path when uploading over HTTPS, else the
+    path as the Globus collection sees it.  A relative collection path is
+    taken from the current directory, which is right for a Globus Connect
+    Personal collection on this machine.
+    """
+    if collection_id is None:
+        return path.expanduser().resolve()
+    return path if path.is_absolute() else Path.cwd() / path
 
 
 # Canonical catalog Model backed by Tara; federated inference selects its deployment.

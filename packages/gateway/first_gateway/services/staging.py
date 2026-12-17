@@ -9,6 +9,8 @@ import anyio
 from globus_sdk import (
     ClientCredentialsAuthorizer,
     ConfidentialAppAuthClient,
+    GlobusAPIError,
+    NetworkError,
     TransferClient,
 )
 
@@ -19,6 +21,10 @@ from first_common.schema.endpoints.staging import StagingArea
 from ..settings import ClientState
 
 logger = logging.getLogger(__name__)
+
+# Seconds a client should wait before retrying when Globus cannot reach the
+# staging collection (its connect attempts time out after about 30 seconds).
+STAGING_RETRY_AFTER_SEC = 10
 
 _transfer_client: TransferClient | None = None
 
@@ -119,9 +125,21 @@ async def ensure_staging_area(user: UserAuthEvent, state: ClientState) -> Stagin
             "(FIRST_DATA_STAGING_GLOBUS_COLLECTION_ID is unset)"
         )
     tc = get_transfer_client(state)
-    return await anyio.to_thread.run_sync(
-        prep_globus_staging_area,
-        tc,
-        user.id,
-        collection_id,
-    )
+    try:
+        return await anyio.to_thread.run_sync(
+            prep_globus_staging_area,
+            tc,
+            user.id,
+            collection_id,
+        )
+    except (GlobusAPIError, NetworkError) as exc:
+        # A Globus 5xx (e.g. 502 EndpointError when Transfer cannot connect to
+        # the collection's server) or a network failure is transient: tell the
+        # client to retry. A 4xx means the gateway is misconfigured: keep the 500.
+        if isinstance(exc, GlobusAPIError) and exc.http_status < 500:
+            raise
+        logger.warning(f"Globus unavailable while preparing staging area: {exc!r}")
+        raise ServiceUnavailable(
+            "Globus could not reach the data-staging collection; retry shortly.",
+            retry_after_sec=STAGING_RETRY_AFTER_SEC,
+        ) from exc

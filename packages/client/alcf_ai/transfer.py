@@ -1,13 +1,16 @@
 """
-Globus Transfer helpers: move files or directories between a user's collection
-and the inference data-staging collection, or HTTPS-upload a single file.
+Movers for the inference data-staging collection: Globus Transfer between it
+and another collection, or direct HTTPS upload/download from this machine.
 """
 
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import perf_counter
+from typing import Any, Callable, Iterator, TypeVar
 
 import globus_sdk
 import httpx
@@ -19,6 +22,35 @@ logger = logging.getLogger(__name__)
 
 # inference_data_staging Globus Guest Collection:
 STAGING_COLLECTION_ID = "96c7390b-a3e8-4dd4-a327-1af7d143283e"
+
+# Files moved in parallel by an HTTPS directory upload or download.
+HTTPS_CONCURRENCY = 8
+
+# Attempts at a Transfer API call on the staging collection while Globus
+# reports it unreachable (a 5xx such as 502 EndpointError), and the pause between.
+GLOBUS_ATTEMPTS = 3
+GLOBUS_RETRY_DELAY_SEC = 5
+
+T = TypeVar("T")
+
+
+def _retry_transient(call: Callable[[], T]) -> T:
+    """Run a Transfer API call, retrying a Globus 5xx or network failure."""
+    for attempt in range(1, GLOBUS_ATTEMPTS + 1):
+        try:
+            return call()
+        except (globus_sdk.GlobusAPIError, globus_sdk.NetworkError) as exc:
+            transient = not isinstance(exc, globus_sdk.GlobusAPIError) or (
+                exc.http_status >= 500 and "exists" not in str(exc.code).lower()
+            )
+            if not transient or attempt == GLOBUS_ATTEMPTS:
+                raise
+            logger.warning(
+                f"Globus could not reach the staging collection; retrying in "
+                f"{GLOBUS_RETRY_DELAY_SEC}s ({attempt}/{GLOBUS_ATTEMPTS})"
+            )
+            time.sleep(GLOBUS_RETRY_DELAY_SEC)
+    raise AssertionError("unreachable")
 
 
 class TransferError(Exception):
@@ -119,36 +151,159 @@ def run_globus_transfer(
     )
 
 
-def https_put_to_collection(local_path: Path, remote_path: Path) -> TransferResult:
+class StagingHttps:
     """
-    HTTPS PUT a local file into the inference staging area.
+    Direct HTTPS access to the staging collection, for users without a Globus
+    endpoint of their own.  Files move with HTTPS PUT/GET; directories are
+    created and listed through the Transfer API, all as the logged-in user.
+    Requires ``<collection>:https`` at login.
     """
-    transfer_auth = get_transfer_authorizer([f"{STAGING_COLLECTION_ID}:https"])
-    tc = globus_sdk.TransferClient(authorizer=transfer_auth)
 
-    https_auth = get_https_authorizer(STAGING_COLLECTION_ID)
-
-    endpoint = tc.get_endpoint(STAGING_COLLECTION_ID)
-    https_server = endpoint["https_server"]
-    headers = {"Authorization": str(https_auth.get_authorization_header())}
-
-    local_path = Path(local_path).expanduser().resolve()
-    assert local_path.is_file()
-
-    start = perf_counter()
-    with open(local_path, "rb") as f:
-        r = httpx.put(
-            f"{https_server}/{Path(remote_path).as_posix().lstrip('/')}",
-            content=f,
-            headers=headers,
-            timeout=None,
+    def __init__(self, collection_id: str = STAGING_COLLECTION_ID) -> None:
+        self.collection_id = collection_id
+        self._tc = globus_sdk.TransferClient(
+            authorizer=get_transfer_authorizer([f"{collection_id}:https"])
         )
-    raise_for_status(r)
+        self._https = get_https_authorizer(collection_id)
+        self._server = _retry_transient(
+            lambda: self._tc.get_endpoint(collection_id)["https_server"]
+        )
+        self._http = httpx.Client(timeout=httpx.Timeout(30.0, read=None))
+
+    def _url(self, remote: PurePosixPath) -> str:
+        return f"{self._server}/{remote.as_posix().lstrip('/')}"
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": str(self._https.get_authorization_header())}
+
+    def mkdir(self, remote: PurePosixPath) -> None:
+        """Create ``remote`` (one level); an existing directory is fine."""
+        try:
+            _retry_transient(
+                lambda: self._tc.operation_mkdir(self.collection_id, remote.as_posix())
+            )
+        except globus_sdk.TransferAPIError as exc:
+            if "exists" not in f"{exc.code} {exc.message}".lower():
+                raise
+
+    def makedirs(self, remote: PurePosixPath, under: PurePosixPath) -> None:
+        """Create ``remote`` and any missing parents below ``under``."""
+        for part in reversed([remote, *remote.parents]):
+            if part != under and part.is_relative_to(under):
+                self.mkdir(part)
+
+    def ls(self, remote: PurePosixPath) -> list[dict[str, Any]]:
+        """Entries (``name``, ``type``, ``size``, ...) of the directory ``remote``."""
+        return _retry_transient(
+            lambda: [
+                dict(entry)
+                for entry in self._tc.operation_ls(
+                    self.collection_id, path=remote.as_posix()
+                )
+            ]
+        )
+
+    def walk(self, remote: PurePosixPath) -> Iterator[PurePosixPath]:
+        """Every file under the directory ``remote``, relative to it."""
+        for entry in self.ls(remote):
+            name = PurePosixPath(entry["name"])
+            if entry["type"] == "dir":
+                yield from (name / sub for sub in self.walk(remote / name))
+            else:
+                yield name
+
+    def put(self, local: Path, remote: PurePosixPath) -> int:
+        """Upload one file; returns its size in bytes."""
+        with open(local, "rb") as f:
+            r = self._http.put(self._url(remote), content=f, headers=self._headers())
+        raise_for_status(r)
+        return local.stat().st_size
+
+    def get(self, remote: PurePosixPath, local: Path) -> int:
+        """Download one file; returns its size in bytes."""
+        local.parent.mkdir(parents=True, exist_ok=True)
+        size = 0
+        with self._http.stream("GET", self._url(remote), headers=self._headers()) as r:
+            if r.status_code >= 400:
+                r.read()
+                raise_for_status(r)
+            with open(local, "wb") as f:
+                for chunk in r.iter_bytes():
+                    size += f.write(chunk)
+        return size
+
+
+def _https_result(
+    start: float, nbytes: int, src: str, dst: str, *, upload: bool
+) -> TransferResult:
     elapsed = perf_counter() - start
     return TransferResult(
         elapsed_seconds=elapsed,
-        source_collection_id="local",
-        source_path=local_path.as_posix(),
-        destination_collection_id=STAGING_COLLECTION_ID,
-        destination_path=remote_path.as_posix(),
+        bytes_transferred=nbytes,
+        effective_gbps=nbytes / elapsed / 1e9 if elapsed > 0 else None,
+        source_collection_id="local" if upload else STAGING_COLLECTION_ID,
+        source_path=src,
+        destination_collection_id=STAGING_COLLECTION_ID if upload else "local",
+        destination_path=dst,
+    )
+
+
+def https_upload(
+    https: StagingHttps,
+    local: Path,
+    remote: PurePosixPath,
+    *,
+    area: PurePosixPath,
+    recursive: bool = False,
+) -> TransferResult:
+    """
+    Upload the file (or, with ``recursive``, the directory tree) ``local`` to
+    ``remote`` inside the staging ``area``, creating missing directories.
+    """
+    start = perf_counter()
+    if local.is_dir():
+        if not recursive:
+            raise ValueError(f"{local} is a directory; pass recursive=True")
+        https.makedirs(remote, area)
+        for d in sorted(p for p in local.rglob("*") if p.is_dir()):
+            https.mkdir(remote / d.relative_to(local).as_posix())
+        files = sorted(p for p in local.rglob("*") if p.is_file())
+        with ThreadPoolExecutor(max_workers=HTTPS_CONCURRENCY) as pool:
+            nbytes = sum(
+                pool.map(
+                    lambda p: https.put(p, remote / p.relative_to(local).as_posix()),
+                    files,
+                )
+            )
+    elif local.is_file():
+        https.makedirs(remote.parent, area)
+        nbytes = https.put(local, remote)
+    else:
+        raise FileNotFoundError(f"{local} is not a local file or directory")
+    return _https_result(
+        start, nbytes, local.as_posix(), remote.as_posix(), upload=True
+    )
+
+
+def https_download(
+    https: StagingHttps,
+    remote: PurePosixPath,
+    local: Path,
+    *,
+    recursive: bool = False,
+) -> TransferResult:
+    """
+    Download the file (or, with ``recursive``, the directory tree) ``remote``
+    to ``local``.
+    """
+    start = perf_counter()
+    if recursive:
+        files = list(https.walk(remote))
+        local.mkdir(parents=True, exist_ok=True)
+        with ThreadPoolExecutor(max_workers=HTTPS_CONCURRENCY) as pool:
+            nbytes = sum(pool.map(lambda f: https.get(remote / f, local / f), files))
+    else:
+        nbytes = https.get(remote, local)
+    return _https_result(
+        start, nbytes, remote.as_posix(), local.as_posix(), upload=False
     )

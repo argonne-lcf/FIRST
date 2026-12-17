@@ -49,7 +49,8 @@ class InferenceClient(Client):
     - ``client.catalog``: discover Models, deployments, clusters, access groups.
     - ``client.inference``: federated inference (the gateway picks a backend).
     - ``client.deployment(name)``: inference pinned to a single deployment.
-    - ``client.staging``: Globus data staging in and out of the clusters.
+    - ``client.staging``: move data in and out of your staging area on the
+      clusters, over HTTPS or with Globus Transfer.
     - ``client.sam3`` / ``client.dinov3``: segmentation task-model wrappers.
     - ``client.openai`` / ``client.anthropic``: official SDK clients wired to
       the gateway's OpenAI-compatible and Anthropic-compatible endpoints.

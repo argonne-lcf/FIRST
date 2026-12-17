@@ -32,16 +32,8 @@ token=$(uvx alcf-tokens get-token inference)   # for curl / other SDKs
 uvx alcf-ai whoami                     # the identity the gateway sees
 ```
 
-If you will stage data in or out, authorize those collections in the same
-login.  The one-liner that covers everything below is:
-
-```bash
-uvx alcf-tokens login \
-  --authorize-transfer home \
-  --authorize-transfer 96c7390b-a3e8-4dd4-a327-1af7d143283e:https
-```
-
-See [Data staging](#data-staging) for what those arguments mean.
+Running SAM3 or DINOv3 needs one more login option, covered in
+[Data staging](#data-staging).
 
 Use the token with any OpenAI-compatible tool:
 
@@ -104,79 +96,81 @@ Explicit `--model` takes precedence over both. Without `--api`, the first
 dialect the model supports is used (Chat Completions, then Responses, then
 Messages).
 
-### Non-LLM task models
-
-Models such as segmentation services expose task endpoints instead of LLM
-endpoints (`alcf-ai models ls` lists them).  They read inputs from and write
-results to your data-staging area, so the CLI exposes them through
-model-specific commands that move the data for you: see
-[SAM3](#segment-images-with-sam3) and [DINOv3](#segment-images-with-dinov3)
-below. For direct SDK access, call a supported endpoint with
-`client.inference.post(...)` (see [SDK usage](#sdk-usage)).
-
 ### Data staging
 
-Task models read inputs from (and write results to) a per-user directory on
-the inference data-staging Globus collection (`IRIBeta`, under
-`/eagle/IRIBeta/inference_data_staging/`).  Single files upload over HTTPS;
-folders and large datasets move with Globus Transfer.  Both need the relevant
-collections authorized at login, with `--authorize-transfer`.
+Task models such as [SAM3](#segment-images-with-sam3) and
+[DINOv3](#segment-images-with-dinov3) run on ALCF clusters and read only from
+your **staging area**. That is a private directory the gateway creates for you
+on the inference data-staging Globus collection. Inputs go in before inference
+and results come out after. The `sam3` and `dinov3` commands do both for you.
+Data moves in one of two ways:
 
-Each entry is a collection UUID (or a known alias) plus the scopes you need on
-it: `:https` to read and write files on it directly over HTTPS, and
-`:data_access` for collections that require that scope for Transfer.  The
-[alcf-tokens README](https://github.com/argonne-lcf/alcf-tokens#authorizing-collections)
-documents both in full.
+| Where your data is | How it moves | What you pass |
+| --- | --- | --- |
+| On this machine (no Globus software needed) | HTTPS upload and download | nothing: this is the default |
+| On a Globus collection: [Globus Connect Personal](https://www.globus.org/globus-connect-personal) on this machine, or your institution's collection | Globus Transfer | `--from-collection-id` / `--to-collection-id` |
 
-**Uploading local files** only needs the staging collection, with `:https`:
+HTTPS is the simplest option for single files and small folders. For large or
+many-file datasets, use Globus Transfer, which is faster and retries on its own.
+A collection's UUID is shown on its page in the
+[Globus web app](https://app.globus.org/collections).
+
+**1. Log in once with every collection you use.** Always include the staging
+collection with `:https`. Each login replaces the previous one's consents, so
+list every collection again whenever you add one:
 
 ```bash
-STAGING=96c7390b-a3e8-4dd4-a327-1af7d143283e   # IRIBeta inference_data_staging
+STAGING=96c7390b-a3e8-4dd4-a327-1af7d143283e   # the inference data-staging collection
+
+# HTTPS only:
 uvx alcf-tokens login --authorize-transfer $STAGING:https
+
+# Plus your own Globus collection (repeat --authorize-transfer for more):
+uvx alcf-tokens login --authorize-transfer $STAGING:https \
+                      --authorize-transfer $MY_COLLECTION
 ```
 
-**Transferring from your ALCF home directory to IRIBeta** -- the usual way to
-stage a folder of inputs -- authorizes both collections in one login.  `home`
-is an alias `alcf-tokens` already knows (as are `eagle` and `flare`), and it
-expands to the collection UUID with `:data_access`:
+Append `:data_access` to collections that require it, which includes most
+institutional collections (`$MY_COLLECTION:data_access`). Globus Connect
+Personal does not need it. The ALCF aliases `home`, `eagle` and `flare` already
+include it, so `--authorize-transfer home` authorizes your ALCF home directory.
+See the
+[alcf-tokens README](https://github.com/argonne-lcf/alcf-tokens#authorizing-collections)
+for details.
+
+**2. Move data.** The `staging` commands work like `cp`, with paths relative to
+your staging area. They are handy for checking your setup, or for staging data
+before calling a task model from the SDK:
 
 ```bash
-uvx alcf-tokens login \
-  --authorize-transfer home \
-  --authorize-transfer $STAGING:https
+uvx alcf-ai staging info                     # your staging area, and its path on the clusters
+
+# HTTPS, to and from this machine:
+uvx alcf-ai staging upload hello.txt         # -> hello.txt in your staging area
+uvx alcf-ai staging upload -r images inputs/images
+uvx alcf-ai staging ls inputs
+uvx alcf-ai staging download hello.txt hello-copy.txt
+
+# Globus Transfer, to and from a collection:
+uvx alcf-ai staging upload -r /data/images inputs/images --from-collection-id $MY_COLLECTION
+uvx alcf-ai staging download -r inputs/images /data/images-copy --to-collection-id $MY_COLLECTION
 ```
 
-Then transfer from it by passing the home collection to `stage_in`:
+With a collection, paths are as that collection sees them. A relative path is
+taken from your current directory, which is right for Globus Connect Personal
+on this machine. Directories need `-r`.
 
-```python
-HOME_COLLECTION = "9032dd3a-e841-4687-a163-2720da731b5b"
-stagein = client.staging.stage_in(
-    Path("/home/you/inputs"), Path("inputs"),
-    from_collection_id=HOME_COLLECTION, recursive=True,
-)
-```
-
-For any other collection, pass its UUID instead, appending `:data_access` only
-if it requires that scope:
-
-```bash
-uvx alcf-tokens login \
-  --authorize-transfer $SOURCE_COLLECTION:data_access \
-  --authorize-transfer $STAGING:https
-```
-
-If a consent is missing, `alcf-ai` fails with the exact `alcf-tokens login`
-command that would grant it.
-
-Re-running `alcf-tokens login` with more `--authorize-transfer` entries
-re-consents with the wider set; list every collection you want authorized in
-the same command.
+The `sam3` and `dinov3` commands take the same options. Input comes in from
+`--from-collection-id`, or over HTTPS if you don't give one. Results go back to
+`--to-collection-id`, which defaults to the input's collection, and otherwise
+download over HTTPS beside the input.
 
 ### Segment images with SAM3
 
 Segment a single image by text prompt with [Meta SAM3](https://github.com/facebookresearch/sam3).
-Local files are staged in for you.  Task models only read data from your own
-staging area, so a remote image must be downloaded first:
+The image is uploaded for you, and the result comes back in the response.
+Task models only read from your staging area, so download a remote image
+first:
 
 ```bash
 curl -sLO https://raw.githubusercontent.com/masalim2/sam3-service/refs/heads/main/examples/images/groceries.jpg
@@ -188,17 +182,18 @@ uv run scripts/sam3_preview.py image groceries.jpg result.json labels.npy previe
 ```
 
 For high throughput, bundle images and prompts into WebDataset shards with
-`scripts/sam3_create_webdataset.py`, then submit each shard:
+`scripts/sam3_create_webdataset.py`, then submit each shard. Each results tar
+comes back next to its shard (`shard-00004.results.tar`):
 
 ```bash
 uv run scripts/sam3_create_webdataset.py /path/to/tiff-stack .tiff \
     "Phloem Fibers" "Hydrated Xylem vessels" "Air-based Pith cells" \
     --output-dir test-wds --shard-size 100 --num-workers 4
 
-# These are SYNAPS-I images, so use the SYNAPS-I fine-tune (see below):
+# These are SYNAPS-I images, so use the SYNAPS-I fine-tune (see below).
+# Add --from-collection-id $MY_COLLECTION to move the shards with Globus instead.
 for f in test-wds/*.tar; do
-  uvx alcf-ai sam3 submit-batch $f --from-collection-id $SOURCE_COLLECTION \
-      --model sam3-synaps-i >> batch-inference.log 2>&1 &
+  uvx alcf-ai sam3 submit-batch $f --model sam3-synaps-i >> batch-inference.log 2>&1 &
 done
 wait
 
@@ -231,14 +226,15 @@ models you can use.
 ### Segment images with DINOv3
 
 [DINOv3](https://github.com/facebookresearch/dinov3) segments a **whole folder
-of images at once**: the folder is staged in with Globus Transfer, the GPU
-dataloader batches over every image in it, and the results folder (semantic
-masks, plus optional overlays) is staged back out.
+of images at once**. The folder is staged in, the GPU dataloader batches over
+every image in it, and the results folder (semantic masks, plus optional
+overlays) comes back next to the input folder:
 
 ```bash
-uvx alcf-ai dinov3 submit /path/to/image-folder \
-  --from-collection-id $SOURCE_COLLECTION \
-  --save-overlay
+uvx alcf-ai dinov3 submit /path/to/image-folder --save-overlay
+
+# Large folders: move them with Globus instead of HTTPS.
+uvx alcf-ai dinov3 submit /path/to/image-folder --from-collection-id $MY_COLLECTION
 ```
 
 One folder is one request, so shard large datasets into subfolders and submit
@@ -247,9 +243,8 @@ them concurrently (see the SDK example below).
 Both wrappers take `--model` to target a differently named catalog entry.
 Model weights are fixed when a server launches, so a fine-tune is served as its
 own catalog model and selected with `--model` (as with
-[`sam3-synaps-i`](#fine-tuned-sam3)).  DINOv3's `--checkpoint` picks one of the
+[`sam3-synaps-i`](#fine-tuned-sam3)). DINOv3's `--checkpoint` picks one of the
 checkpoints its server was launched with, by name (never a path).
-Inputs must be in your staging area, and results are written beside them.
 
 ### Coding agents
 
@@ -398,6 +393,11 @@ into a countdown.
 
 ### Data staging and task models
 
+`client.staging` moves data the same two ways as the CLI: name a collection to
+use Globus Transfer, or leave it out to use HTTPS from this machine. Paths in
+the staging area are relative to it. `remote_path()` gives the path a task
+model expects.
+
 ```python
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -405,22 +405,32 @@ from pathlib import Path
 from alcf_ai import InferenceClient
 
 client = InferenceClient()
-collection_id = "your globus collection UUID"
+staging = client.staging
 
-# SAM3 on a single image, uploaded over HTTPS:
-stagein = client.staging.stage_in(Path("photo.jpg"), Path("photo.jpg"))
-result = client.sam3.submit_image(client.staging.remote_path(stagein), "Baguette")
+# HTTPS, to and from this machine:
+staging.stage_in(Path("hello.txt"), Path("inputs/hello.txt"))
+staging.stage_out(Path("inputs/hello.txt"), Path("hello-copy.txt"))
+staging.ls("inputs")
+
+# SAM3 on a single image:
+stagein = staging.stage_in(Path("photo.jpg"), Path("photo.jpg"))
+result = client.sam3.submit_image(staging.remote_path(stagein), "Baguette")
 result.save_labelmap(Path("labels.npy"))
 
-# DINOv3 over pre-sharded subfolders, transferred with Globus and run concurrently:
+# DINOv3 over pre-sharded subfolders on your Globus collection, run concurrently:
+MY_COLLECTION = "your Globus collection UUID"
+
 def run_shard(shard_dir: Path) -> str:
-    stagein = client.staging.stage_in(
-        shard_dir, Path(shard_dir.name), from_collection_id=collection_id, recursive=True
+    stagein = staging.stage_in(
+        shard_dir, Path(shard_dir.name), from_collection_id=MY_COLLECTION, recursive=True
     )
-    result = client.dinov3.submit(client.staging.remote_path(stagein), save_overlay=True)
+    result = client.dinov3.submit(staging.remote_path(stagein), save_overlay=True)
     results_dirname = Path(result.mask_dir).parent.name
-    client.staging.stage_out(
-        collection_id, Path(results_dirname), shard_dir.with_name(results_dirname), recursive=True
+    staging.stage_out(
+        Path(results_dirname),
+        shard_dir.with_name(results_dirname),
+        to_collection_id=MY_COLLECTION,
+        recursive=True,
     )
     return result.mask_dir
 
@@ -429,6 +439,9 @@ with ThreadPoolExecutor(max_workers=8) as pool:
     for future in as_completed([pool.submit(run_shard, s) for s in shards]):
         print(future.result())
 ```
+
+If Globus briefly can't reach the staging collection, the gateway answers 503
+and `alcf-ai` retries for you.
 
 ### Official SDK clients
 

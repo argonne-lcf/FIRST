@@ -9,7 +9,14 @@ from typing import Annotated
 import typer
 
 from ..dinov3 import DEFAULT_MODEL
-from ._shared import get_client, print_json, with_startup_wait
+from ._shared import (
+    FromCollectionOpt,
+    ToCollectionOpt,
+    get_client,
+    print_json,
+    source_path,
+    with_startup_wait,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,21 +27,12 @@ cli = typer.Typer(no_args_is_help=True)
 def submit(
     ctx: typer.Context,
     input_dir: Annotated[Path, typer.Argument(help="Folder of images to segment.")],
-    from_collection_id: Annotated[
-        str,
-        typer.Option(
-            help="Globus collection to stage the folder in from "
-            "(required: folder transfers use Globus, not HTTPS upload)."
-        ),
-    ],
-    to_collection_id: Annotated[
-        str | None,
-        typer.Option(help="Collection to stage results to (default: same as input)."),
-    ] = None,
+    from_collection_id: FromCollectionOpt = None,
+    to_collection_id: ToCollectionOpt = None,
     output_dir: Annotated[
         Path | None,
         typer.Option(
-            help="Destination for the results folder "
+            help="Where to put the results folder "
             "(default: the service-named results folder, next to the input)."
         ),
     ] = None,
@@ -68,14 +66,22 @@ def submit(
     ] = True,
 ) -> None:
     """
-    Stage in a folder of images, run DINOv3 segmentation, and stage out the
+    Stage in a folder of images, run DINOv3 segmentation, and bring back the
     results folder (semantic masks, and overlays if requested).
+
+    The folder is uploaded from this machine over HTTPS, or transferred with
+    Globus from --from-collection-id.  Results come back the same way unless
+    --to-collection-id says otherwise.
 
     One folder is one inference request; shard large datasets into subfolders
     and submit them concurrently for higher throughput.
     """
     client = get_client(ctx)
-    input_dir = input_dir.expanduser().resolve()
+    input_dir = source_path(input_dir, from_collection_id)
+    if from_collection_id is None and not input_dir.is_dir():
+        raise typer.BadParameter(
+            f"{input_dir} is not a local folder", param_hint="INPUT_DIR"
+        )
 
     logger.info(f"Staging in folder {input_dir}")
     stagein = client.staging.stage_in(
@@ -105,14 +111,15 @@ def submit(
     # The service derives the results directory itself and reports it back as
     # mask_dir (== <results_dir>/semantic_masks). Stage out that directory.
     results_dirname = Path(result.mask_dir).parent.name
+    to_collection_id = to_collection_id or from_collection_id
     if output_dir is None:
         output_dir = input_dir.with_name(results_dirname)
-    output_dir = output_dir.expanduser().resolve()
+    output_dir = source_path(output_dir, to_collection_id)
     logger.info(f"Staging out results folder to {output_dir}")
     stageout = client.staging.stage_out(
-        to_collection_id or from_collection_id,
         Path(results_dirname),
         output_dir,
+        to_collection_id=to_collection_id,
         recursive=True,
     )
     logger.info(f"Stage out complete: {stageout}")

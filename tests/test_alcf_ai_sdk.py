@@ -1,10 +1,13 @@
 """alcf-ai SDK: error mapping, SSE framing, inference calls, and warm-up."""
 
-from pathlib import Path
+import json
+from pathlib import Path, PurePosixPath
 from typing import Any
 
+import globus_sdk
 import httpx
 import pytest
+import requests
 
 from alcf_ai import InferenceClient, StartupStatus
 from alcf_ai._http import iter_sse, raise_for_status
@@ -23,7 +26,9 @@ from first_common.errors import (
 )
 
 from .fixtures.alcf_ai import (
+    STAGING_AREA,
     FakeGateway,
+    FakeStagingHttps,
     blocked_response,
     cold_start_response,
     error_body,
@@ -323,54 +328,165 @@ def test_dinov3_wrapper_uses_fixed_protocol(
     }
 
 
-def test_staging_api(
-    sdk_client: InferenceClient, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+def test_staging_globus_transfers(
+    sdk_client: InferenceClient,
+    gateway: FakeGateway,
+    staging_https: FakeStagingHttps,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from alcf_ai import staging as staging_module
     from alcf_ai.transfer import TransferResult
 
-    gateway.routes["PUT /api/data/v1/staging"] = httpx.Response(
-        200,
-        json={
-            "collection_id": "coll",
-            "path": "/user-staging/u1/",
-            "acl_rule_id": "r",
-            "principal": "u1",
-        },
-    )
-    calls: list[tuple[str, Any]] = []
+    transfers: list[dict[str, Any]] = []
 
     def fake_transfer(**kwargs: Any) -> TransferResult:
-        calls.append(("globus", kwargs))
+        transfers.append(kwargs)
         return TransferResult(
             1.0, kwargs["source_path"], "coll", kwargs["destination_path"]
         )
 
-    def fake_put(local: Path, remote: Path) -> TransferResult:
-        calls.append(("https", (local, remote)))
-        return TransferResult(1.0, str(local), "coll", remote.as_posix())
-
     monkeypatch.setattr(staging_module, "run_globus_transfer", fake_transfer)
-    monkeypatch.setattr(staging_module, "https_put_to_collection", fake_put)
 
     result = sdk_client.staging.stage_in(
         Path("/data/imgs"), Path("imgs"), from_collection_id="src", recursive=True
     )
-    assert calls[-1][1]["destination_path"] == "/user-staging/u1/imgs"
-    assert calls[-1][1]["recursive"] is True
-    assert sdk_client.staging.remote_path(result).endswith("/user-staging/u1/imgs")
+    assert transfers[-1]["source_collection_id"] == "src"
+    assert transfers[-1]["destination_path"] == "/user-staging/u1/imgs"
+    assert transfers[-1]["recursive"] is True
+    assert sdk_client.staging.remote_path(result) == (
+        "/eagle/IRIBeta/inference_data_staging/user-staging/u1/imgs"
+    )
 
-    with pytest.raises(ValueError, match="requires a from_collection_id"):
-        sdk_client.staging.stage_in(Path("/data/imgs"), Path("imgs"), recursive=True)
-    with pytest.raises(ValueError, match="relative"):
-        sdk_client.staging.stage_in(Path("/data/f"), Path("/abs"))
+    sdk_client.staging.stage_out(
+        Path("out"), Path("/remote/out"), to_collection_id="dst", recursive=True
+    )
+    assert transfers[-1]["source_collection_id"] == "coll"
+    assert transfers[-1]["source_path"] == "/user-staging/u1/out"
+    assert transfers[-1]["destination_collection_id"] == "dst"
+    assert transfers[-1]["destination_path"] == "/remote/out"
 
-    sdk_client.staging.stage_out("dst", Path("out"), Path("/local/out"), recursive=True)
-    assert calls[-1][1]["source_path"] == "/user-staging/u1/out"
-    assert calls[-1][1]["source_collection_id"] == "coll"
-
+    # Globus transfers never touch the HTTPS mover.
+    assert staging_https.files == {} and staging_https.mkdir_calls == []
     # The staging area is fetched once and cached.
     assert sum(r.url.path == "/api/data/v1/staging" for r in gateway.requests) == 1
+
+
+def test_staging_https_round_trip(
+    sdk_client: InferenceClient, staging_https: FakeStagingHttps, tmp_path: Path
+) -> None:
+    staging = sdk_client.staging
+    hello = tmp_path / "hello.txt"
+    hello.write_text("hello")
+
+    # A top-level file needs no directories.
+    result = staging.stage_in(hello, Path("hello.txt"))
+    assert result.destination_path == "/user-staging/u1/hello.txt"
+    assert result.bytes_transferred == 5
+    assert staging_https.mkdir_calls == []
+
+    # A nested destination creates the missing directories first.
+    staging.stage_in(hello, Path("a/b/hello.txt"))
+    assert staging_https.mkdir_calls == [
+        PurePosixPath("/user-staging/u1/a"),
+        PurePosixPath("/user-staging/u1/a/b"),
+    ]
+
+    staging.stage_out(Path("a/b/hello.txt"), tmp_path / "back.txt")
+    assert (tmp_path / "back.txt").read_text() == "hello"
+
+    # Directories go up and come back down with their tree intact.
+    folder = tmp_path / "folder"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "x.png").write_bytes(b"x")
+    (folder / "sub" / "y.png").write_bytes(b"yy")
+    up = staging.stage_in(folder, Path("imgs"), recursive=True)
+    assert up.bytes_transferred == 3
+    assert {e["name"] for e in staging.ls("imgs")} == {"x.png", "sub"}
+
+    down = staging.stage_out(Path("imgs"), tmp_path / "out", recursive=True)
+    assert down.bytes_transferred == 3
+    assert (tmp_path / "out" / "x.png").read_bytes() == b"x"
+    assert (tmp_path / "out" / "sub" / "y.png").read_bytes() == b"yy"
+
+
+def test_staging_rejects_bad_paths(
+    sdk_client: InferenceClient, staging_https: FakeStagingHttps, tmp_path: Path
+) -> None:
+    with pytest.raises(ValueError, match="relative to your staging area"):
+        sdk_client.staging.stage_in(tmp_path, Path("/abs"), recursive=True)
+    with pytest.raises(ValueError, match="relative to your staging area"):
+        sdk_client.staging.stage_out(Path("../other-user"), tmp_path / "x")
+    with pytest.raises(ValueError, match="recursive=True"):
+        sdk_client.staging.stage_in(tmp_path, Path("dir"))
+    with pytest.raises(FileNotFoundError):
+        sdk_client.staging.stage_in(tmp_path / "missing", Path("missing"))
+
+
+def test_staging_area_retries_transient_503(
+    sdk_client: InferenceClient, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("alcf_ai.staging.time.sleep", sleeps.append)
+    unreachable = httpx.Response(
+        503,
+        content=error_body("service_unavailable", "Globus could not reach it"),
+        headers={"Retry-After": "10", "content-type": "application/json"},
+    )
+    responses = [unreachable, unreachable, httpx.Response(200, json=STAGING_AREA)]
+    gateway.routes["PUT /api/data/v1/staging"] = lambda _req: responses.pop(0)
+
+    area = sdk_client.staging.ensure_staging_area()
+    assert area.path == "/user-staging/u1/"
+    assert sleeps == [10, 10]
+
+
+def test_staging_area_does_not_retry_final_503(
+    sdk_client: InferenceClient, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    monkeypatch.setattr("alcf_ai.staging.time.sleep", lambda _s: pytest.fail("slept"))
+    gateway.routes["PUT /api/data/v1/staging"] = httpx.Response(
+        503,
+        content=error_body("service_unavailable", "Data staging is not configured"),
+        headers={"content-type": "application/json"},
+    )
+    with pytest.raises(ServiceUnavailable, match="not configured"):
+        sdk_client.staging.ensure_staging_area()
+
+
+def _globus_error(status: int, code: str) -> globus_sdk.TransferAPIError:
+    response = requests.Response()
+    response.status_code = status
+    response.headers["Content-Type"] = "application/json"
+    response._content = json.dumps({"code": code, "message": code}).encode()
+    response.request = requests.Request("POST", "https://transfer.test/x").prepare()
+    return globus_sdk.TransferAPIError(response)
+
+
+@pytest.mark.parametrize(
+    ("error", "calls"),
+    [
+        (_globus_error(502, "EndpointError"), 3),  # unreachable: retried
+        (_globus_error(403, "PermissionDenied"), 1),  # final
+        (_globus_error(502, "ExternalError.MkdirFailed.Exists"), 1),  # not transient
+    ],
+)
+def test_transfer_calls_retry_transient_globus_errors(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, calls: int
+) -> None:
+    from alcf_ai import transfer
+
+    monkeypatch.setattr("alcf_ai.transfer.time.sleep", lambda _s: None)
+    attempts: list[int] = []
+
+    def call() -> None:
+        attempts.append(1)
+        raise error
+
+    with pytest.raises(globus_sdk.TransferAPIError):
+        transfer._retry_transient(call)
+    assert len(attempts) == calls
 
 
 def test_models_listing_and_catalog_lookup(

@@ -1,7 +1,7 @@
 """alcf-ai CLI: rendering of catalog tables, chat across dialects, tasks."""
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
@@ -18,6 +18,7 @@ from first_common.errors import StartupBlocked
 from .fixtures.alcf_ai import (
     CATALOG_MODELS,
     FakeGateway,
+    FakeStagingHttps,
     blocked_response,
     cold_start_response,
     pilot_deployment,
@@ -559,6 +560,72 @@ def test_dinov3_submit_cli_stages_in_and_out(
     assert [t["recursive"] for t in transfers] == [True, True]
     assert transfers[1]["source_path"] == "/user-staging/u1/imgs-results"
     assert transfers[1]["destination_path"] == str(tmp_path / "imgs-results")
+
+
+def test_dinov3_submit_cli_over_https(
+    gateway: FakeGateway, staging_https: FakeStagingHttps, tmp_path: Path
+) -> None:
+    """Without a collection, the folder is uploaded and the results downloaded."""
+    masks = PurePosixPath("/user-staging/u1/imgs-results/semantic_masks")
+
+    def segment(_request: httpx.Request) -> httpx.Response:
+        # The service writes its results folder beside the input.
+        staging_https.dirs |= {masks.parent, masks}
+        staging_https.files[masks / "a.png"] = b"mask"
+        return httpx.Response(200, json={"mask_dir": str(masks)})
+
+    gateway.routes["POST /api/federated/v1/segmentation"] = segment
+    input_dir = tmp_path / "imgs"
+    input_dir.mkdir()
+    (input_dir / "a.png").write_bytes(b"img")
+
+    run("dinov3", "submit", str(input_dir))
+    assert staging_https.files[PurePosixPath("/user-staging/u1/imgs/a.png")] == b"img"
+    assert gateway.last_json["input_dir"] == (
+        "/eagle/IRIBeta/inference_data_staging/user-staging/u1/imgs"
+    )
+    assert (tmp_path / "imgs-results" / "semantic_masks" / "a.png").read_bytes() == (
+        b"mask"
+    )
+
+
+def test_sam3_submit_batch_cli_over_https(
+    gateway: FakeGateway, staging_https: FakeStagingHttps, tmp_path: Path
+) -> None:
+    results = PurePosixPath("/user-staging/u1/shard.results.tar")
+
+    def segment(_request: httpx.Request) -> httpx.Response:
+        staging_https.files[results] = b"results"
+        return httpx.Response(200, json={"result_path": str(results)})
+
+    gateway.routes["POST /api/federated/v1/promptable-segmentation"] = segment
+    shard = tmp_path / "shard.tar"
+    shard.write_bytes(b"tar")
+
+    run("sam3", "submit-batch", str(shard))
+    assert staging_https.files[PurePosixPath("/user-staging/u1/shard.tar")] == b"tar"
+    assert gateway.last_json["data_uri"].endswith("/user-staging/u1/shard.tar")
+    assert (tmp_path / "shard.results.tar").read_bytes() == b"results"
+
+
+def test_staging_cli_round_trip(
+    staging_https: FakeStagingHttps,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("hello.txt").write_text("hello")
+
+    assert "user-staging/u1" in run("staging", "info")
+    run("staging", "upload", "hello.txt", "inputs/hello.txt")
+    assert "hello.txt" in run("staging", "ls", "inputs")
+    run("staging", "download", "inputs/hello.txt", "back.txt")
+    assert Path("back.txt").read_text() == "hello"
+
+    # A directory needs -r, as with cp.
+    Path("dir").mkdir()
+    result = runner.invoke(cli, ["staging", "upload", "dir"])
+    assert result.exit_code != 0 and "recursive" in str(result.exception)
 
 
 def test_singular_aliases() -> None:

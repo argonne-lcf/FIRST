@@ -10,7 +10,16 @@ import typer
 from rich.table import Table
 
 from ..sam3 import DEFAULT_MODEL
-from ._shared import console, err_console, get_client, print_json, with_startup_wait
+from ._shared import (
+    FromCollectionOpt,
+    ToCollectionOpt,
+    console,
+    err_console,
+    get_client,
+    print_json,
+    source_path,
+    with_startup_wait,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +67,10 @@ def submit_image(
     """
     Segment one image by text prompt.
 
-    A local file is uploaded to your staging area first; otherwise the image
-    must already be in your staging area.  Preview the result with
-    scripts/sam3_preview.py.
+    A local file is uploaded to your staging area over HTTPS first; a path or
+    file:// URI must already be in your staging area, given as its cluster path (see
+    `alcf-ai staging info`).  The result comes back in the response, so there
+    is nothing to stage out.  Preview it with scripts/sam3_preview.py.
     """
     if "://" in image_uri and not image_uri.startswith("file://"):
         raise typer.BadParameter(
@@ -112,19 +122,34 @@ def submit_batch(
         Path,
         typer.Argument(help="WebDataset tar (see scripts/sam3_create_webdataset.py)."),
     ],
-    from_collection_id: Annotated[
-        str | None,
-        typer.Option(help="Globus collection holding the tar (default: HTTPS upload)."),
+    from_collection_id: FromCollectionOpt = None,
+    to_collection_id: ToCollectionOpt = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Where to put the results tar (default: <input>.results.tar, "
+            "next to the input).",
+        ),
     ] = None,
     model: ModelOpt = DEFAULT_MODEL,
     wait: WaitOpt = True,
 ) -> None:
     """
-    Stage in a WebDataset tar, run batch segmentation, and stage the results
-    tar back next to the input (when a collection id is given).
+    Stage in a WebDataset tar, run batch segmentation, and bring back the
+    results tar.
+
+    The tar is uploaded from this machine over HTTPS, or transferred with
+    Globus from --from-collection-id.  Results come back the same way unless
+    --to-collection-id says otherwise.
     """
     client = get_client(ctx)
-    dataset_path = dataset_path.expanduser().resolve()
+    dataset_path = source_path(dataset_path, from_collection_id)
+    if from_collection_id is None and not dataset_path.is_file():
+        raise typer.BadParameter(
+            f"{dataset_path} is not a local file", param_hint="DATASET_PATH"
+        )
 
     logger.info(f"Staging in {dataset_path}")
     stagein = client.staging.stage_in(
@@ -142,11 +167,12 @@ def submit_batch(
     )
     logger.info(f"Inference completed: {result}")
 
-    if from_collection_id:
-        stageout = client.staging.stage_out(
-            from_collection_id,
-            Path(Path(result.result_path).name),
-            dataset_path.with_suffix(".results.tar"),
-        )
-        logger.info(f"Stage out complete: {stageout}")
+    to_collection_id = to_collection_id or from_collection_id
+    output = source_path(
+        output or dataset_path.with_suffix(".results.tar"), to_collection_id
+    )
+    stageout = client.staging.stage_out(
+        Path(Path(result.result_path).name), output, to_collection_id=to_collection_id
+    )
+    logger.info(f"Stage out complete: {stageout}")
     print_json(result)
