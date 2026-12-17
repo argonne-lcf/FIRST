@@ -128,6 +128,11 @@ check fails, and a failed check is also posted to Slack.
         pki/log-shipping/s3-ca.pem           # the Camel S3 endpoint's CA
         pki/log-shipping/clickhouse-ca.crt   # the ClickHouse CA
 
+    Make them world-readable (`chmod 755 pki/log-shipping`, `chmod 644` the
+    certificates). `vector` is root with every capability dropped, so it reads
+    only what the permission bits allow, and it fails to start on a CA file it
+    cannot open. They are public certificates, not secrets.
+
 2. **`.env`** on the host:
 
         COMPOSE_PROFILES=log-shipping

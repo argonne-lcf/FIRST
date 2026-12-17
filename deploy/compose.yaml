@@ -307,7 +307,9 @@ services:
       - ./log-shipping/vector/v2.yaml:/etc/log-shipping/vector/v2.yaml:ro
       - ./log-shipping/vector/gateway_logs.vrl:/etc/log-shipping/vector/gateway_logs.vrl:ro
       - ./log-shipping/vector/settings.sh:/etc/log-shipping/vector/settings.sh:ro
-      # Private CAs for S3 / ClickHouse, if they need one (*_CA_FILE).
+      # Private CAs for S3 / ClickHouse, if they need one (*_CA_FILE). Must
+      # be world-readable (0755 dir, 0644 files): with no capabilities, root
+      # here cannot read the host user's 0600 files.
       - ../pki/log-shipping:/etc/log-shipping/pki:ro
       # Docker's json-file logs. Read-only, and root in the container: the
       # files are root's. `docker info -f '{{.DockerRootDir}}'` gives the path.
