@@ -48,16 +48,17 @@ services:
     deploy:
       replicas: 4 # prod: compose.prod.yaml
     # CPU priority when the VM is busy (cgroup v2 cpu.weight; no effect while
-    # cores are idle). Docker maps cpu_shares to a weight as
-    # 1 + (shares - 2) * 9999 / 262142: unset keeps 100 (the same as host
-    # services such as nginx and dockerd), 5120 gives ~196, 512 gives ~20.
-    # Note 1024 is NOT neutral: it lowers a container to 39.
-    #   hot path (gateway, redis)          5120: twice anything else
+    # cores are idle). runc maps cpu_shares to a weight on a log scale, with
+    # 1024 (or unset) giving 100, the same as host services such as nginx and
+    # dockerd. Measured on the VMs (Docker 29): 2048 -> 173, 256 -> 35.
+    #   hot path (gateway, redis)          2048: ~1.7x anything else
     #   control plane (controller, pg)     unset
     #   logs and metrics (vector,
-    #   prompt shippers, prometheus)       512: yield under load
+    #   prompt shippers, prometheus)       256: yield under load
+    # Kept moderate: nginx and dockerd (json-file logs) are on every request's
+    # path too, and share the CPU with all the replicas.
     # No `cpus` cap on the hot path: a cap stalls it even with cores free.
-    cpu_shares: 5120
+    cpu_shares: 2048
     restart: unless-stopped
     # Longer than uvicorn's --timeout-graceful-shutdown (20s, deploy/Dockerfile).
     stop_grace_period: 30s
@@ -221,7 +222,7 @@ services:
       - "128"
     networks:
       - gateway
-    cpu_shares: 5120 # hot path: every request's admission (see inference-gateway)
+    cpu_shares: 2048 # hot path: every request's admission (see inference-gateway)
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "-u", "redis://127.0.0.1:6380", "ping"]
@@ -267,7 +268,7 @@ services:
     mem_limit: ${PROMETHEUS_MEM_LIMIT:-4g}
     # Admin-only queries: a ceiling, and low priority when the VM is busy.
     cpus: 2.0
-    cpu_shares: 512
+    cpu_shares: 256
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ${FIRST_PROMETHEUS_SCRAPE_DIR:-./prometheus-scrape.d}:/etc/prometheus/scrape.d:ro
@@ -322,7 +323,7 @@ services:
     # Shares the VM with the gateway: a ceiling, low priority when busy, and
     # ~3x its peak memory (~250 MB under heavy load). Its buffers are on disk.
     cpus: 1.0
-    cpu_shares: 512
+    cpu_shares: 256
     mem_limit: 768m
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8686/health"]
@@ -358,7 +359,7 @@ services:
     # Each cycle uploads in a burst of a few seconds at up to one core. Low
     # priority lets that burst yield to the gateway; rclone peaks ~150 MB.
     cpus: 1.0
-    cpu_shares: 512
+    cpu_shares: 256
     mem_limit: 512m
     logging: *logging
 
