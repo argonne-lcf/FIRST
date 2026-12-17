@@ -2,30 +2,23 @@
 # End-to-end check of log shipping on this host. Run from the repo root with
 # the stack up (it uses the stack selected by .env, like `docker compose`):
 #
-#   ./scripts/verify-log-shipping.sh                  # V2, and V1 if deployed
-#   ./scripts/verify-log-shipping.sh --write-v1-line  # also append a test line
-#                                                     # to the V1 log (not on prod)
+#   ./scripts/verify-log-shipping.sh
 #
 # It sends one marked item down each path and waits for the far end to
 # acknowledge it:
 #   prompts   a test file is uploaded to S3 and deleted locally
 #   V2 logs   a marked request reaches the S3 archive (its access line) and
 #             ClickHouse (its ResponseLog)
-#   V1 logs   lines V1 wrote meanwhile reach both (or the test line, see above)
 #
 # The S3 archive is written every 5 minutes, so allow about 7. Test objects
 # stay in the bucket (the prompt test files under .../verify/).
 set -euo pipefail
-
-WRITE_V1_LINE=false
-[[ ${1:-} == --write-v1-line ]] && WRITE_V1_LINE=true
 
 MARKER="verify-$(date +%s)"
 FAILED=0
 dc() { docker compose "$@"; }
 ok() { echo "  ok    $*"; }
 fail() { echo "  FAIL  $*"; FAILED=1; }
-has_service() { dc ps --services --status running | grep -qx "$1"; }
 
 # Value of one Vector metric for one component (0 if it has no series yet).
 metric() {
@@ -71,16 +64,11 @@ verify_prompts() { # <service> <path under /data>
 }
 
 verify_prompts prompt-shipper "large-requests/verify/$MARKER.json"
-if has_service prompt-shipper-v1; then
-    verify_prompts prompt-shipper-v1 "$MARKER.json"
-fi
 
 # --- structured logs ---------------------------------------------------------
 ch_before=$(metric component_sent_events_total clickhouse)
 s3_before=$(metric component_sent_events_total s3_v2)
-s3_v1_before=$(metric component_sent_events_total s3_v1)
 v2_before=$(metric component_sent_events_total lines_v2)
-v1_before=$(metric component_sent_events_total lines_v1)
 
 echo "V2 logs: sending a marked request through the gateway ($MARKER)"
 # An unknown path: the 404 is logged as an access line (archive only) and as a
@@ -92,26 +80,10 @@ try:
 except urllib.error.HTTPError:
     pass"
 
-if $WRITE_V1_LINE; then
-    echo "V1 logs: appending a marked line to the V1 log"
-    dc exec -T prompt-shipper-v1 true # the service must exist
-    line="{\"timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%S.000000+00:00)\", \"level\": \"INFO\", \"logger\": \"verify\", \"message\": \"$MARKER\"}"
-    dc run --rm -T --no-deps --entrypoint sh \
-        -v "${V1_LOG_DIR:-/home/webportal/raw-prod-logs}:/v1" prompt-shipper-v1 \
-        -c "echo '$line' >> /v1/out.log.\$(date -u +%Y-%m-%d)"
-fi
-
 if wait_sent lines_v2 "$v2_before" 60; then
     ok "Vector read the V2 line from Docker's log"
 else
     fail "Vector read nothing from the V2 gateway's Docker log (DOCKER_ROOT_DIR? json-file driver?)"
-fi
-if has_service prompt-shipper-v1; then
-    if wait_sent lines_v1 "$v1_before" 60; then
-        ok "Vector read new V1 lines"
-    else
-        fail "Vector read no new V1 lines in 60s (no V1 traffic? try --write-v1-line on a test host)"
-    fi
 fi
 if wait_sent clickhouse "$ch_before" 60; then
     ok "ClickHouse accepted an insert"
@@ -123,13 +95,6 @@ if wait_sent s3_v2 "$s3_before" 420; then
     ok "S3 accepted a V2 archive object"
 else
     fail "S3 accepted no V2 archive object in 7 minutes (see: docker compose logs vector)"
-fi
-if has_service prompt-shipper-v1; then
-    if wait_sent s3_v1 "$s3_v1_before" 120; then
-        ok "S3 accepted a V1 archive object"
-    else
-        fail "S3 accepted no V1 archive object (see: docker compose logs vector)"
-    fi
 fi
 
 # Read the marker back from the archive, using the prompt shipper's rclone.
@@ -144,13 +109,6 @@ if [[ $(in_archive v2/raw/logs) -ge 1 ]]; then
     ok "the V2 line is in the S3 archive"
 else
     fail "the V2 line is not in the S3 archive"
-fi
-if $WRITE_V1_LINE; then
-    if [[ $(in_archive v1/raw/vector-logs) -ge 1 ]]; then
-        ok "the V1 line is in the S3 archive"
-    else
-        fail "the V1 line is not in the S3 archive"
-    fi
 fi
 
 echo

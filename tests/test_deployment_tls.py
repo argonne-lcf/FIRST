@@ -196,7 +196,6 @@ OVERLAYS = [
     "compose.analytics.yaml",
     "compose.dev-analytics.yaml",
     "compose.tunnel.yaml",
-    "compose.v1-logs.yaml",
 ]
 
 

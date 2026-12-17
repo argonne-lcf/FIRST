@@ -18,7 +18,6 @@ the differences for each environment. The base file never runs alone.
 | `deploy/first.service.example` | Template systemd unit to run the prod stack on boot. |
 | `deploy/prometheus.yml` | Prometheus scrape config (controller-manager + discovered backends). |
 | `deploy/prometheus-web.yml` | TLS 1.3 configuration for Prometheus's HTTPS API/UI. |
-| `deploy/compose.v1-logs.yaml` | Opt-in overlay — ships the V1 gateway's logs until V1 retires. See [Log Shipping](log-shipping.md). |
 | `deploy/log-shipping/` | Vector config and the rclone script for the `vector` and `prompt-shipper` services (`log-shipping` profile). |
 | `deploy/compose.analytics.yaml` | The `prometheus-analytics-proxy` service: Analytics Grafana's read-only view of Prometheus. Layered by prod and by the dev-gateway analytics overlay. |
 | `deploy/prometheus-analytics-proxy.conf` | That proxy's nginx config: query API only. |

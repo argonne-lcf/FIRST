@@ -1,5 +1,5 @@
-# Vector: settings and sinks shared by every log pipeline (v2.yaml, and v1.yaml
-# until V1 retires). Vector loads every *.yaml in this directory; see
+# Vector: settings and sinks shared by every log pipeline (v2.yaml). Vector
+# loads every *.yaml in this directory; see
 # docs/deployment/log-shipping.md.
 #
 # Each pipeline file provides:

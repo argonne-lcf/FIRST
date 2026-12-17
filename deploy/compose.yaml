@@ -73,7 +73,7 @@ services:
     # The gateway's stdout is the structured usage log. Vector ships it from
     # these files (log-shipping/vector/v2.yaml), so they are json-file, and
     # their size is how long shipping may be down before lines are lost:
-    # 80 x 500 MB = 40 GB, over two weeks at ~2.5 GB/day (V1 writes 1.8 GB
+    # 80 x 500 MB = 40 GB, over two weeks at ~2.5 GB/day (V1 wrote 1.8 GB
     # a day; Docker's JSON wrapping adds about a third).
     # `labels` records which container wrote each line.
     logging:

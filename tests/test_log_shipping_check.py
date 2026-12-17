@@ -233,11 +233,11 @@ async def test_prompt_shipper_expired_deletion_is_its_own_alert(
 
 
 async def test_each_configured_shipper_needs_a_status(tmp_path: Path) -> None:
-    """V1 and V2 side by side: a missing V1 status alerts, V2 stays quiet."""
+    """Two shippers: a missing status alerts for that one, the other stays quiet."""
     _write_status(tmp_path, name="v2")
     client_state = _client_state(tmp_path)
-    client_state.settings.log_shipping.prompt_shippers = ["v2", "v1"]
+    client_state.settings.log_shipping.prompt_shippers = ["v2", "other"]
     with _prometheus(VECTOR_UP):
         [obs] = await check_log_shipping(client_state)
-    assert obs.key == "log_shipping/prompts/v1"
-    assert "prompt-shipper-v1" in obs.summary
+    assert obs.key == "log_shipping/prompts/other"
+    assert "prompt-shipper-other" in obs.summary

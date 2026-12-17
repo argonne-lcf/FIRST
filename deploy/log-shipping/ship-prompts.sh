@@ -16,7 +16,7 @@
 # `ship-prompts.sh rclone ...` runs rclone with the same remote (named `s3:`).
 #
 # Settings (.env.secret.log-shipping, and `environment:` in compose):
-#   SHIPPER_NAME   names the status file (v2, v1)
+#   SHIPPER_NAME   names the status file (v2)
 #   S3_ENDPOINT, S3_BUCKET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
 #   S3_REGION, S3_CA_FILE   optional
 #   DEST_PREFIX    files land under s3://$S3_BUCKET/$DEST_PREFIX/
@@ -66,8 +66,8 @@ write_status() {
 
 cycle() {
     # --no-check-dest: upload without first listing or probing the
-    #   destination, which holds hundreds of thousands of new objects a day
-    #   (millions in V1's flat prefix). Re-uploading a file is harmless.
+    #   destination, which holds hundreds of thousands of new objects a day.
+    #   Re-uploading a file is harmless.
     # --max-duration: a large backlog is worked off over several cycles, so
     #   the status file stays fresh. rclone then exits 10.
     rclone move "$SRC" "$DEST" \

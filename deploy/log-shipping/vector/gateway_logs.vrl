@@ -1,9 +1,10 @@
 # One gateway log line -> one analytics.gateway_logs row.
 #
-# Shared by the V1 and V2 pipelines (rows_v1, rows_v2). The mapping is the one
+# Used by the V2 pipeline (rows_v2). The mapping is the one
 # the table was built around (FIRST-analytics templates/vector.yaml.j2) and
 # the twin of FIRST-analytics scripts/backfill-gateway-logs.sql: keep them in
-# step.
+# step. The V1 cases below (`prompt` / `result`, lines with no event id) stay
+# for that reason: the backfill still covers V1 history.
 #
 # .message is the app's JSONL line on input. The parsed fields are merged on
 # top and the line's own `message` becomes `log_message`.
