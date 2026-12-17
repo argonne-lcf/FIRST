@@ -244,6 +244,60 @@ async def test_cross_model_retirement_before_dispatch(
 
 
 @pytest.mark.parametrize("api", ["chat/completions", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_same_model_replacement_keeps_identifier_before_dispatch(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    api: str,
+    stream: bool,
+) -> None:
+    name = "shared-model"
+    url = "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1"
+    model = _model(
+        name,
+        deployments=[_deployment(f"tara/{name}", "tara")],
+        retired_deployments=[
+            RetiredDeployment.model_validate(
+                {
+                    "name": f"minerva/{name}",
+                    "cluster_name": "minerva",
+                    "replacement": {
+                        "cluster_name": "tara",
+                        "model_name": name,
+                        "base_url": url,
+                    },
+                }
+            )
+        ],
+    )
+    model.supported_endpoints = ["chat/completions", "responses", "messages"]
+    monkeypatch.setattr(
+        app.state.router_config_manager, "_current", RouterConfig(models=[model])
+    )
+    body = {"model": name, "stream": stream}
+    if api == "responses":
+        body.update(input="hi", max_output_tokens=5)
+    else:
+        body.update(_CHAT)
+    response = await client.post(
+        f"/resource_server/minerva/api/v1/{api}",
+        json=body,
+        headers=auth_header(USER_TOKEN),
+    )
+    error = _error(response, 410, "deployment_retired")
+    info = error["info"]
+    assert isinstance(info, dict)
+    assert info["replacement_model"] == name
+    assert info["replacement_cluster"] == "tara"
+    assert info["replacement_base_url"] == url
+    assert f"Keep model '{name}'" in str(error["message"])
+    assert url in str(error["message"])
+    assert "Change both" not in str(error["message"])
+    assert response.headers["content-type"].startswith("application/json")
+    assert "location" not in response.headers
+
+
+@pytest.mark.parametrize("api", ["chat/completions", "responses", "messages"])
 async def test_cross_model_guidance_filtered_by_target_acl(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

@@ -454,10 +454,19 @@ def deployment_retired_error(
     )
     if retired.replacement and alternatives:
         replacement = retired.replacement
+        if replacement.model_name == model.name:
+            guidance = (
+                f"Keep model '{model.name}' and change your client's base URL "
+                f"to {replacement.base_url} for cluster '{replacement.cluster_name}'."
+            )
+        else:
+            guidance = (
+                f"Change both your client's model to '{replacement.model_name}' "
+                f"on cluster '{replacement.cluster_name}' and its base URL to "
+                f"{replacement.base_url}."
+            )
         message = (
-            f"{subject} has been retired. Change both your client's model to "
-            f"'{replacement.model_name}' on cluster '{replacement.cluster_name}' "
-            f"and its base URL to {replacement.base_url}. "
+            f"{subject} has been retired. {guidance} "
             "Requests are not redirected or replayed."
         )
     elif retired.replacement:
