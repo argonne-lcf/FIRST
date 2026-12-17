@@ -174,7 +174,8 @@ def test_local_exporter_private_token_and_owned_stop(
     )
     monitor.start()
     try:
-        _wait_until(lambda: routes and pid_file.exists())
+        # The shell creates pid_file before echo writes to it.
+        _wait_until(lambda: routes and pid_file.exists() and pid_file.read_text())
         ((hosts, token),) = routes
         assert hosts == ("127.0.0.1",) and re.fullmatch(r"[a-f0-9]{64}", token)
         token_file = Path(token_path_file.read_text())
@@ -186,6 +187,11 @@ def test_local_exporter_private_token_and_owned_stop(
         assert os.getpgid(pid) == pid
         if sys.platform == "linux":  # /proc is Linux-only
             proc = Path("/proc") / str(pid)
+            # Mid-execve, cmdline and environ read back empty: wait for the
+            # shell's `exec /bin/sleep` to finish before inspecting them.
+            _wait_until(
+                lambda: (proc / "cmdline").read_bytes().startswith(b"/bin/sleep\0")
+            )
             assert token.encode() not in (proc / "cmdline").read_bytes()
             environ = (proc / "environ").read_bytes().split(b"\0")
             assert all(token.encode() not in variable for variable in environ)
