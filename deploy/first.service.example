@@ -1,6 +1,8 @@
 # systemd unit for FIRSTv2 Docker Compose stack
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now first.service
+# Changed an installed copy's [Install] section? `sudo systemctl reenable
+# first.service` updates its links (it starts and stops nothing).
 #
 # One-time before first start: `make prod-init` (creates the external volumes).
 # Migrations stay manual: `make prod-rollout` offers to run them.
@@ -10,11 +12,20 @@
 #
 # This is a lightweight oneshot wrapper: Compose's own `restart: unless-stopped`
 # keeps individual containers alive while dockerd runs; this unit ties the whole
-# stack's lifecycle to boot/shutdown and ordering after docker.
+# stack's lifecycle to dockerd's, not just to boot:
+#
+# - dockerd stopping (shutdown, a snap refresh, `systemctl stop|restart`) stops
+#   the stack first, with `docker compose stop`. Otherwise systemd kills dockerd
+#   and every container with it once its stop timeout runs out.
+# - dockerd starting again starts this unit, whose `up --no-recreate` starts
+#   every container: Docker's own restore after an unclean stop can miss some.
 
 [Unit]
 Description=FIRSTv2 Docker Compose stack
-Wants=snap.docker.dockerd.service
+# Stopped (and restarted) with dockerd, and ordered after it: started after
+# dockerd is up, stopped before dockerd goes down.
+BindsTo=snap.docker.dockerd.service
+PartOf=snap.docker.dockerd.service
 After=snap.docker.dockerd.service network-online.target
 Wants=network-online.target
 
@@ -24,10 +35,13 @@ RemainAfterExit=yes
 WorkingDirectory=/home/webportal/FIRST
 User=webportal
 Group=webportal
-ExecStartPre=-/snap/bin/docker compose pull --quiet
 ExecStart=/snap/bin/docker compose up -d --no-recreate
 ExecStop=/snap/bin/docker compose stop
 TimeoutStartSec=0
+# Room for the slowest stop_grace_period (gateway replicas: 30s).
+TimeoutStopSec=120
 
 [Install]
-WantedBy=multi-user.target
+# multi-user.target: start on boot. snap.docker.dockerd.service: start again
+# whenever dockerd starts, e.g. after a snap refresh.
+WantedBy=multi-user.target snap.docker.dockerd.service
