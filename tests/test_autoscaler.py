@@ -6,12 +6,14 @@ update. The signal/ladder/sustain math itself is covered in
 test_autoscaler_logic.py.
 """
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import sqlalchemy as sa
+from prometheus_client import REGISTRY
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -25,6 +27,7 @@ from first_gateway import Settings
 from first_gateway.controllers.workers.autoscaler import (
     EWMA_ZERO_FLOOR,
     PilotAutoscaler,
+    count_capacity_rejects,
     decide_scale,
     ladder_target,
     update_ewma,
@@ -206,6 +209,63 @@ async def test_cold_start_on_recent_reject(
     ctrl.client_state.redis_pubsub.publish.assert_awaited_once_with(  # type: ignore[attr-defined]
         Channel.desired_replicas_changed, "dep-cold"
     )
+
+
+async def test_scale_change_logged_with_model_and_demand(
+    db: async_sessionmaker[AsyncSession],
+    redis: Redis,
+    gateway_caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The decision line says what drove it (scripts/autoscale_report.py parses
+    it), with the model and the demand inputs as structured fields."""
+    async with db.begin() as sess:
+        await _seed_parents(sess)
+        model = await Model.get_by_name(sess, "llama")
+        await _insert_deployment(
+            sess, "dep-cold", desired_replicas=0, scaling_strategy=_strategy([(0.0, 1)])
+        )
+    await redis.hset(
+        Keys.model_rejects("llama"),
+        mapping={
+            "capacity_rejects_total": "1",
+            "last_reject_ts": str(datetime.now(timezone.utc).timestamp() - 3),
+        },
+    )
+
+    with gateway_caplog.at_level(logging.INFO, logger="first_gateway"):
+        await _make_controller(db, redis).reconcile(model.uid)
+
+    [rec] = [r for r in gateway_caplog.records if "desired_replicas" in r.getMessage()]
+    msg = rec.getMessage()
+    assert msg.startswith(
+        "pilot-autoscaler: deployment dep-cold desired_replicas 0 -> 1 (cold start:"
+    )
+    assert "; inflight=0, reject_rate=" in msg and "last reject 3s ago)" in msg
+    fields = rec.__dict__
+    assert (fields["model"], fields["deployment"]) == ("llama", "dep-cold")
+    assert (fields["desired_from"], fields["desired_to"]) == (0, 1)
+    assert fields["inflight"] == 0 and fields["last_reject_age_sec"] >= 3
+
+
+def test_capacity_rejects_counter_baselines_then_advances() -> None:
+    def value() -> float | None:
+        return REGISTRY.get_sample_value(
+            "autoscaler_model_capacity_rejects_total", {"model": "counter-test"}
+        )
+
+    # First sample: the series exists at 0, whatever the shared total is, so
+    # the next reject is an increase().
+    count_capacity_rejects("counter-test", 41)
+    assert value() == 0
+    count_capacity_rejects("counter-test", 42)
+    assert value() == 1
+    count_capacity_rejects("counter-test", 42)
+    assert value() == 1
+    # Redis flushed: the total restarts, becoming the new baseline.
+    count_capacity_rejects("counter-test", 2)
+    assert value() == 1
+    count_capacity_rejects("counter-test", 5)
+    assert value() == 4
 
 
 async def test_lazy_and_eager_siblings_diverge(
@@ -467,7 +527,7 @@ async def test_stale_premise_skips_without_publishing(
     orig_write = ctrl._write_desired
 
     async def racing_write(
-        dep: PilotDeployment, new_desired: int, *, reason: str = ""
+        dep: PilotDeployment, new_desired: int, **kwargs: Any
     ) -> None:
         async with db.begin() as sess:
             await sess.execute(
@@ -475,7 +535,7 @@ async def test_stale_premise_skips_without_publishing(
                 .where(PilotDeployment.uid == dep.uid)
                 .values(desired_replicas=7)
             )
-        await orig_write(dep, new_desired, reason=reason)
+        await orig_write(dep, new_desired, **kwargs)
 
     ctrl._write_desired = racing_write  # type: ignore[method-assign]
     await ctrl.reconcile(model.uid)

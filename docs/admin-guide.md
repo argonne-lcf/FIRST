@@ -888,8 +888,11 @@ API and answers 403 to everything else.
 
 Useful metrics from the controller manager: `controller_reconcile_total`,
 `controller_poll_interval_used_fraction` (near 1 means a controller is falling
-behind), and `controller_worker_restarts_total`. Its `/controllers` page shows
-each worker's heartbeats, errors, and restarts.
+behind), and `controller_worker_restarts_total`. The autoscaler exports
+`autoscaler_desired_replicas`, `autoscaler_model_demand_ewma`, and
+`autoscaler_model_capacity_rejects_total`, the turned-away requests that feed
+the demand signal. The Control Plane dashboard graphs all three. Its
+`/controllers` page shows each worker's heartbeats, errors, and restarts.
 
 ### Dashboards and analytics
 
@@ -1003,6 +1006,17 @@ gwerr --since 30m
 A user reporting a 500 can quote `error.error_id` from the response body:
 `docker compose logs inference-gateway --since=1h | grep <error_id>` finds its
 traceback.
+
+### Why did a deployment scale?
+
+A deployment at zero replicas starts on its model's first turned-away request:
+one 503 is enough. Usage dashboards show no traffic for such a model, because
+nothing was served.
+
+
+Open the Control Plane dashboard's Pilot Autoscaler row. It shows capacity
+rejects by model beside desired replicas, and lists the models turning requests
+away.
 
 ### What users' errors mean
 

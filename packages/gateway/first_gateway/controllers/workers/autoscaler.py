@@ -15,9 +15,10 @@ or `first-admin reconcile-reset`.
 
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import sqlalchemy as sa
-from prometheus_client import Gauge
+from prometheus_client import Counter, Gauge
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -50,6 +51,28 @@ DEMAND_EWMA = Gauge(
     "Exponentially weighted moving average model demand signal",
     ["model"],
 )
+CAPACITY_REJECTS = Counter(
+    "autoscaler_model_capacity_rejects",
+    "Requests the gateway turned away for lack of capacity (nothing running, "
+    "all replicas full or cooling down, cannot start), per model: the reject "
+    "half of the demand signal, read from the shared Redis counter each tick. "
+    "Each series starts at 0 on the autoscaler's first tick, so increase() "
+    "counts even a model's first reject.",
+    ["model"],
+)
+# The shared Redis total last seen per model, to advance CAPACITY_REJECTS by.
+_rejects_seen: dict[str, int] = {}
+
+
+def count_capacity_rejects(model: str, rejects_total: int) -> None:
+    """Advance the model's CAPACITY_REJECTS to the shared total.  The first
+    sample only creates the series (at 0) as its baseline; a total that went
+    down (Redis flushed) becomes the new baseline."""
+    counter = CAPACITY_REJECTS.labels(model)
+    seen = _rejects_seen.get(model)
+    if seen is not None and rejects_total > seen:
+        counter.inc(rejects_total - seen)
+    _rejects_seen[model] = rejects_total
 
 
 def update_reject_window(
@@ -215,6 +238,23 @@ class PilotAutoscaler(Controller):
         rt.reject_window = window
         rt.demand_ewma = ewma
         DEMAND_EWMA.labels(model.name).set(ewma)
+        count_capacity_rejects(model.name, model_rt.capacity_rejects_total)
+
+        # Why the signal is what it is, for the decision log line.
+        last_reject = model_rt.last_capacity_reject
+        reject_age = (now - last_reject).total_seconds() if last_reject else None
+        demand = (
+            f"inflight={model_rt.total_inflight}, "
+            f"reject_rate={reject_rate:.3g}/s, last reject "
+            + (f"{reject_age:.0f}s ago" if reject_age is not None else "never")
+        )
+        log_extra: dict[str, Any] = {
+            "model": model.name,
+            "ewma": ewma,
+            "inflight": model_rt.total_inflight,
+            "reject_rate": reject_rate,
+            "last_reject_age_sec": reject_age,
+        }
 
         # -- B. Decide + write desired_replicas per child deployment --
         live_names: set[str] = set()
@@ -230,7 +270,9 @@ class PilotAutoscaler(Controller):
             )
             DESIRED_REPLICAS.labels(model.name, dep.name).set(new_desired)
             if new_desired != dep.desired_replicas:
-                await self._write_desired(dep, new_desired, reason=reason)
+                await self._write_desired(
+                    dep, new_desired, reason=f"{reason}; {demand}", log_extra=log_extra
+                )
 
         # Prune candidate state for deployments that no longer exist.
         rt.scale_down_candidates = {
@@ -315,11 +357,18 @@ class PilotAutoscaler(Controller):
         return new_desired, reason
 
     async def _write_desired(
-        self, dep: PilotDeployment, new_desired: int, *, reason: str = ""
+        self,
+        dep: PilotDeployment,
+        new_desired: int,
+        *,
+        reason: str = "",
+        log_extra: dict[str, Any] | None = None,
     ) -> None:
         """Premised UPDATE of one deployment's desired_replicas. A stale premise
         is logged and skipped (the next tick re-reads) rather than failing the
-        whole model's reconcile."""
+        whole model's reconcile.  The change is logged as one line (the
+        message format is parsed by scripts/autoscale_report.py) carrying
+        ``log_extra`` as structured fields."""
         # A policy edit can leave desired and failures unchanged. Do not let an
         # already-computed decision overwrite a new manual/scaling policy.
         # Both SQL NULL and JSON null deserialize to None for this JSONB column.
@@ -365,6 +414,13 @@ class PilotAutoscaler(Controller):
             dep.desired_replicas,
             new_desired,
             reason or "no reason given",
+            extra={
+                "model": dep.model_name,
+                "deployment": dep.name,
+                "desired_from": dep.desired_replicas,
+                "desired_to": new_desired,
+                **(log_extra or {}),
+            },
         )
         await self.client_state.redis_pubsub.publish(
             Channel.desired_replicas_changed, dep.name
