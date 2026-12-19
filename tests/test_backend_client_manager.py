@@ -2,6 +2,8 @@ import asyncio
 import json
 import logging
 import socket
+from collections.abc import AsyncGenerator
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -181,7 +183,7 @@ async def test_in_flight_ends_however_the_request_does() -> None:
     client = await fake.serve_backend(upstream)
     abandoned = await client.post("/endless", b"{}")
     assert client.in_flight == 1
-    abandoned.close()  # as when the caller disconnects
+    bcm.close_stream(abandoned, abandoned=True)
     assert client.in_flight == 0
 
     finished = await client.post("/stream", b"{}")
@@ -272,6 +274,53 @@ async def test_stream_relays_backend_chunks(monkeypatch: pytest.MonkeyPatch) -> 
     assert isinstance(response, StreamingResponse)
     relayed = b"".join([chunk async for chunk in response.body_iterator])  # type: ignore[misc]
     assert relayed == b"data: [DONE]\n\n"
+    settle = service.admission_controller.settle
+    assert isinstance(settle, AsyncMock)
+    settle.assert_awaited_once()
+
+
+@pytest.mark.parametrize("state", ["tls", "http", "released", "detached", "closing"])
+async def test_disconnect_only_aborts_the_owned_tls_stream(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """The response may have reached EOF while the downstream send was blocked."""
+    model = _config("https://backend.example/v1").models[0]
+    deployment = model.deployments[0]
+    service = _service(monkeypatch)
+    client = AsyncMock(spec=bcm.BackendClient)
+    upstream = Mock(spec=aiohttp.ClientResponse, status=200, closed=False)
+    client.post.return_value = upstream
+    transport = upstream.connection.transport
+    transport.get_extra_info.return_value = None if state == "http" else object()
+    if state == "closing":
+        transport.abort.side_effect = OSError("already closing")
+
+    async def chunks() -> AsyncGenerator[bytes, None]:
+        yield b"data: {}\n\n"
+        pytest.fail("must not read the rest of a cancelled stream")
+
+    upstream.content.iter_any = chunks
+    response = await service._handle_streaming(
+        client,
+        OpenAIChatCompletionsPayload(model="m", messages=[], stream=True),
+        "chat/completions",
+        model,
+        deployment,
+        deployment.backends[0],
+    )
+    body = cast(AsyncGenerator[bytes, None], response.body_iterator)
+    assert await anext(body) == b"data: {}\n\n"
+    if state == "released":
+        upstream.closed = True
+    elif state == "detached":
+        upstream.connection = None
+    await body.aclose()
+    if state in {"tls", "closing"}:
+        transport.abort.assert_called_once_with()
+    else:
+        transport.abort.assert_not_called()
+    upstream.close.assert_called_once_with()
+    client.post.assert_awaited_once()
     settle = service.admission_controller.settle
     assert isinstance(settle, AsyncMock)
     settle.assert_awaited_once()

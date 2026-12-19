@@ -1,5 +1,6 @@
 """StaticDeployment mTLS: client certificate sets for externally-managed upstreams."""
 
+import asyncio
 import ipaddress
 import ssl
 import threading
@@ -11,6 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import web
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -304,6 +306,60 @@ async def test_backend_client_presents_client_cert(
             assert resp.status == 200
     finally:
         await manager.close_all()
+
+
+async def test_abandoned_mtls_stream_leaves_other_stream_and_pool_usable(
+    certs: CertSet,
+) -> None:
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=certs.mtls.ca_file)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_cert_chain(certs.server_crt, certs.server_key)
+    finish = asyncio.Event()
+    sockets = {}
+
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        transport = request.transport
+        assert transport is not None
+        sockets[request.path] = transport
+        if request.path == "/reuse":
+            return web.Response(body=b"again")
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"first")
+        await finish.wait()
+        if request.path == "/keep":
+            await resp.write(b"last")
+        return resp
+
+    app = web.Application()
+    app.router.add_post("/{path}", upstream)
+    runner = web.AppRunner(app, shutdown_timeout=0.2)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=ctx).start()
+        client = bcm.BackendClient(
+            f"https://127.0.0.1:{runner.addresses[0][1]}", ssl=certs.mtls.ssl_context()
+        )
+        try:
+            keep = await client.post("/keep", b"{}")
+            drop = await client.post("/drop", b"{}")
+            assert client.in_flight == 2
+            bcm.close_stream(drop, abandoned=True)
+            assert client.in_flight == 1
+            async with asyncio.timeout(3):
+                while not sockets["/drop"].is_closing():
+                    await asyncio.sleep(0.01)
+            finish.set()
+            assert await keep.read() == b"firstlast"
+            async with await client.post("/reuse", b"{}") as resp:
+                assert await resp.read() == b"again"
+            assert sockets["/reuse"] is sockets["/keep"]
+            assert client.in_flight == 0
+        finally:
+            finish.set()
+            await client.aclose()
+    finally:
+        await runner.cleanup()
 
 
 async def test_unloadable_cert_set_fails_only_that_backend(

@@ -48,6 +48,7 @@ from .backend_client_manager import (
     BACKEND_ERRORS,
     BackendClient,
     BackendClientManager,
+    close_stream,
     is_read_timeout,
 )
 from .context import get_request_id, get_request_summary, upstream_timer
@@ -627,9 +628,7 @@ class InferenceService:
                 )
                 raise  # abort the client's stream rather than end it cleanly
             finally:
-                # A stream read to its end has already returned its connection
-                # to the pool; one abandoned midway is closed here.
-                response.close()
+                close_stream(response, abandoned=not ended and broken is None)
                 with anyio.CancelScope(shield=True):
                     # Whatever arrived, however the stream ended (completed,
                     # broken by the backend, or closed by a client disconnect).

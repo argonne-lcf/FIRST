@@ -156,6 +156,27 @@ def is_read_timeout(exc: BaseException) -> bool:
     return isinstance(exc, aiohttp.SocketTimeoutError)
 
 
+def close_stream(response: aiohttp.ClientResponse, *, abandoned: bool) -> None:
+    """Release a streaming response, propagating a caller disconnect upstream.
+
+    With uvloop, a graceful TLS close can wait for the peer's close_notify
+    while nginx continues generating the entire abandoned response. Only
+    abort the HTTP/1.1 transport still owned by this unfinished response.
+    At EOF aiohttp can already have returned it to the pool for another
+    request. Never cache the transport across a read or an await.
+    """
+    if abandoned and not response.closed:
+        connection = response.connection
+        transport = connection.transport if connection is not None else None
+        if transport is not None and transport.get_extra_info("ssl_object") is not None:
+            try:
+                transport.abort()
+            except (OSError, RuntimeError):
+                # Still release the pool slot and settle the request.
+                logger.warning("Could not abort abandoned upstream TLS stream")
+    response.close()
+
+
 def _connector(
     limit: int, ssl: SSLContext | bool, proxy: str | None
 ) -> aiohttp.TCPConnector:
