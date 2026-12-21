@@ -314,10 +314,26 @@ def test_configure_codex_splits_providers_by_wire_api(
     assert (home / ".codex" / "alcf-google-gemma-4-31B-it.config.toml").exists()
 
 
+@pytest.mark.parametrize(
+    ("default_model", "expected_provider"),
+    [
+        ("openai/gpt-oss-120b", "custom.example"),
+        ("google/gemma-4-31B-it", "custom.example-chat"),
+    ],
+)
 def test_configure_codex_custom_provider_id(
-    home: Path, models: list[AgentModel]
+    home: Path,
+    models: list[AgentModel],
+    default_model: str,
+    expected_provider: str,
 ) -> None:
-    path = configure_codex(
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        f'model = "{default_model}"\nmodel_provider = "alcf-inference-service"\n'
+    )
+
+    configure_codex(
         BASE_URL,
         "tok",
         models,
@@ -328,7 +344,8 @@ def test_configure_codex_custom_provider_id(
     )
 
     config = tomlkit.parse(path.read_text())
-    assert config["model_provider"] == "custom.example"
+    assert config["model"] == default_model  # user's model choice preserved
+    assert config["model_provider"] == expected_provider
     assert config["model_providers"]["custom.example"]["wire_api"] == "responses"
     assert config["model_providers"]["custom.example-chat"]["wire_api"] == "chat"
 
@@ -361,6 +378,42 @@ def test_input_modalities_filtered_to_agent_schema() -> None:
     assert "input" not in pi_model_entry(video_only)
     codex = build_codex_catalog(upstream, prompt, video_only, "0.90.0")
     assert codex["models"][0]["input_modalities"] == ["text"]
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "expected_provider"),
+    [(None, "alcf-inference-service"), ("custom.example", "custom.example")],
+)
+def test_configure_codex_replaces_incompatible_existing_default(
+    home: Path,
+    models: list[AgentModel],
+    provider_id: str | None,
+    expected_provider: str,
+) -> None:
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        'model = "google/gemma-4-31B-it"\n'
+        'model_provider = "alcf-inference-service-chat"\n'
+    )
+
+    configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version="0.100.0",
+        fetch_catalog=_fake_catalog,
+        profile=None,
+        provider_id=provider_id,
+    )
+
+    config = tomlkit.parse(path.read_text())
+    assert config["model"] == "openai/gpt-oss-120b"
+    assert config["model_provider"] == expected_provider
+    assert f"{expected_provider}-chat" not in config["model_providers"]
+    assert config["model_catalog_json"] == str(
+        home / ".codex" / "catalogs" / "openai-gpt-oss-120b.json"
+    )
 
 
 def test_configure_codex_new_versions_drop_chat_only_models(

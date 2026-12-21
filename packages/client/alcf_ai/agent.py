@@ -808,6 +808,10 @@ def configure_codex(
 
     responses_models = [m for m in models if m.supports_responses]
     chat_models = [m for m in models if not m.supports_responses]
+    default_model_id = str(config.get("model", ""))
+    replace_incompatible_default = responses_only and any(
+        m.id == default_model_id for m in chat_models
+    )
     if responses_only and chat_models:
         logger.warning(
             f"Codex {version} only supports the Responses API; skipping "
@@ -845,10 +849,22 @@ def configure_codex(
         assignments += [(m, chat_provider_id) for m in chat_models]
     config["model_providers"] = providers
 
-    # Pick a default model only when the user hasn't already configured one.
-    if assignments and "model" not in config:
-        config["model"] = assignments[0][0].id
-        config["model_provider"] = assignments[0][1]
+    # Preserve existing models unless Codex can no longer serve the default.
+    if assignments:
+        if "model" not in config or replace_incompatible_default:
+            config["model"] = assignments[0][0].id
+            config["model_provider"] = assignments[0][1]
+            if replace_incompatible_default:
+                logger.warning(
+                    f"Replacing incompatible default model {default_model_id!r} "
+                    f"with {assignments[0][0].id!r} for Codex {version}."
+                )
+        elif provider_id is not None:
+            model_id = str(config["model"])
+            config["model_provider"] = next(
+                (provider for model, provider in assignments if model.id == model_id),
+                assignments[0][1],
+            )
 
     catalog_paths: dict[tuple[str, str], Path] = {}
     try:
