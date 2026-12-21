@@ -911,16 +911,28 @@ def codex_launch(
         PROVIDER_NAME if responses else f"{PROVIDER_NAME} (Chat Completions)"
     )
     provider_path = tomlkit.key(["model_providers", provider]).as_string()
+    try:
+        existing_provider = (
+            _load_toml(_codex_home() / "config.toml")
+            .get("model_providers", {})
+            .get(provider, {})
+        )
+    except ConfigLoadError:
+        existing_provider = {}
     overrides = {
         "model_provider": _toml_string(provider),
         f"{provider_path}.name": _toml_string(provider_name),
         f"{provider_path}.base_url": _toml_string(federated_url(base_url)),
         f"{provider_path}.wire_api": _toml_string(wire_api),
-        f"{provider_path}.env_key": _toml_string("ALCF_API_KEY"),
         f"{provider_path}.env_http_headers": (
             f'{{"{SESSION_HEADER}"="{SESSION_ENV}"}}'
         ),
     }
+    if not (
+        _version_tuple(version) >= _CODEX_AUTH_COMMAND_VERSION
+        and "auth" in existing_provider
+    ):
+        overrides[f"{provider_path}.env_key"] = _toml_string("ALCF_API_KEY")
     if model.context_window:
         overrides["model_context_window"] = str(model.context_window)
 

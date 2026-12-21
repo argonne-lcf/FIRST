@@ -22,6 +22,7 @@ from alcf_ai.agent import (
     ConfigLoadError,
     ModelCapabilities,
     build_codex_catalog,
+    codex_launch,
     configure_claude,
     configure_codex,
     configure_opencode,
@@ -899,6 +900,47 @@ def test_agent_run_codex_one_shot_and_responses_requirement(
     assert result.exit_code == 2
     assert "does not support the Responses API" in _plain_output(result.output)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("existing_auth", "version", "preserve_command"),
+    [
+        ("command", "0.134.0", True),
+        ("command", "0.117.9", False),
+        ("bearer", "0.134.0", False),
+    ],
+)
+def test_codex_launch_uses_safe_authentication(
+    home: Path,
+    models: list[AgentModel],
+    existing_auth: str,
+    version: str,
+    preserve_command: bool,
+) -> None:
+    provider = "alcf-inference-service"
+    config_path = home / ".codex" / "config.toml"
+    config_path.parent.mkdir()
+    if existing_auth == "command":
+        config_path.write_text(
+            f"[model_providers.{provider}.auth]\n"
+            'command = "alcf-tokens"\nargs = ["get-token", "inference"]\n'
+        )
+    else:
+        config_path.write_text(
+            f'[model_providers.{provider}]\nexperimental_bearer_token = "stale-token"\n'
+        )
+    original = config_path.read_text()
+    model = next(m for m in models if m.id == "openai/gpt-oss-120b")
+
+    env, args = codex_launch(BASE_URL, "new-token", model, version=version)
+
+    joined_args = "\n".join(args)
+    env_key = f'model_providers.{provider}.env_key="ALCF_API_KEY"'
+    assert (env_key not in joined_args) is preserve_command
+    assert "experimental_bearer_token" not in joined_args
+    assert "new-token" not in joined_args
+    assert env["ALCF_API_KEY"] == "new-token"
+    assert config_path.read_text() == original
 
 
 def test_agent_run_codex_custom_provider_id(
