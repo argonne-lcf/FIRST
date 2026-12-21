@@ -255,6 +255,26 @@ def _fake_catalog(version: str) -> tuple[dict[str, Any], str]:
     )
 
 
+def test_configure_codex_rejects_chat_only_selection_before_writing(
+    home: Path, models: list[AgentModel]
+) -> None:
+    chat_only = [m for m in models if m.id == "google/gemma-4-31B-it"]
+    path = home / ".codex" / "alcf.config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("model = 'keep-me'\n")
+
+    with pytest.raises(typer.BadParameter, match="Responses API"):
+        configure_codex(
+            BASE_URL,
+            "tok",
+            chat_only,
+            version="0.149.1",
+            fetch_catalog=_fake_catalog,
+        )
+
+    assert path.read_text() == "model = 'keep-me'\n"
+
+
 def test_configure_codex_splits_providers_by_wire_api(
     home: Path, models: list[AgentModel]
 ) -> None:
@@ -455,6 +475,49 @@ def test_agent_configure_cli(
         "openai/gpt-oss-120b"
     ]
     assert config["plugin"] == [["alcf-ai-opencode-plugin", {"tokenHelper": HELPER}]]
+
+
+@pytest.mark.parametrize("agent", ["opencode", "codex", "pi", "claude"])
+def test_agent_configure_unknown_model_is_a_parameter_error(
+    home: Path,
+    sdk_client: InferenceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+
+    result = CliRunner().invoke(
+        cli, ["agent", "configure", agent, "--model", "does-not-exist"]
+    )
+
+    assert result.exit_code == 2
+    assert "Unknown or inaccessible model(s): does-not-exist" in _plain_output(
+        result.output
+    )
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_agent_configure_invalid_profile_skips_auth(
+    home: Path,
+    sdk_client: InferenceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+
+    def unexpected_auth(_service: str) -> str:
+        raise AssertionError(
+            "credentials should not be requested for an invalid profile"
+        )
+
+    monkeypatch.setattr("alcf_ai.commands.agent.get_access_token", unexpected_auth)
+
+    result = CliRunner().invoke(
+        cli, ["agent", "configure", agent, "--profile", "bad/profile"]
+    )
+
+    assert result.exit_code == 2
+    assert "profile names must start" in _plain_output(result.output).lower()
 
 
 @pytest.mark.parametrize("agent", ["opencode", "pi"])

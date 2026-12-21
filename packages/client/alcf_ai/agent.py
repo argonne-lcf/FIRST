@@ -815,6 +815,12 @@ def configure_codex(
         )
         chat_models = []
 
+    if responses_only and not responses_models:
+        raise typer.BadParameter(
+            f"No selected models support the Responses API required by Codex {version}.",
+            param_hint="--model",
+        )
+
     providers = config.get("model_providers", tomlkit.table())
     assignments: list[tuple[AgentModel, str]] = []
     base_provider_id = provider_id or PROVIDER_KEY
