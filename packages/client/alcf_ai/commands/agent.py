@@ -10,7 +10,6 @@ from rich.table import Table
 from ..agent import (
     _AUTO_APPROVE_OVERWRITES,
     AGENT_ENDPOINTS,
-    SESSION_ENV,
     Agent,
     AgentModel,
     ConfigLoadError,
@@ -133,7 +132,6 @@ def run(
 
     model_name = model or default_model_name()
     env = os.environ.copy()
-    env.setdefault(SESSION_ENV, "default")
     launch_args: list[str] = []
     match agent:
         case "claude":
@@ -268,9 +266,8 @@ def configure(
     can be found, the current token is embedded and you must re-run this
     command after it expires.
 
-    Requests carry an X-ALCF-Session-ID header from $ALCF_SESSION_ID so
-    backends can reuse prompt caches.  For claude, export
-    ANTHROPIC_CUSTOM_HEADERS="X-ALCF-Session-ID: <id>" instead.
+    Claude Code, Codex, OpenCode, and pi use their native session-affinity
+    headers when available.
     """
     if agent not in ("opencode", "codex", "pi"):
         if not _is_default_parameter(ctx, "provider_id"):
