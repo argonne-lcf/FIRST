@@ -26,9 +26,7 @@ import tomlkit
 import typer
 from pydantic import BaseModel, ConfigDict
 from tomlkit.exceptions import TOMLKitError
-from tomlkit.items import InlineTable
 
-from first_common.schema.endpoints.base import SESSION_HEADER
 from first_common.schema.resources.read import ModelPublic
 
 logger = logging.getLogger(__name__)
@@ -42,11 +40,6 @@ AGENTS: tuple[Agent, ...] = ("opencode", "codex", "pi", "claude")
 
 PROVIDER_KEY = "alcf-inference-service"
 PROVIDER_NAME = "ALCF Inference Service"
-
-# The gateway routes requests sharing SESSION_HEADER to the same backend for
-# prompt-cache reuse (and forwards it to backends that route replicas
-# themselves); agents fill it from $ALCF_SESSION_ID.
-SESSION_ENV = "ALCF_SESSION_ID"
 
 # Endpoints an agent can drive; a model qualifies if it serves any of them.
 _OPENAI_ENDPOINTS = frozenset({"chat/completions", "responses"})
@@ -436,7 +429,6 @@ def _configure_opencode_v1(
         "options": {
             "baseURL": federated_url(base_url),
             "apiKey": "alcf-ai-auto-refresh" if token_helper else api_key,
-            "headers": {SESSION_HEADER: f"{{env:{SESSION_ENV}}}"},
         },
         "models": {m.id: opencode_model_entry(m) for m in models},
     }
@@ -469,7 +461,6 @@ def _configure_opencode_v2(
             "headerTimeout": False,
             "chunkTimeout": False,
         },
-        "headers": {SESSION_HEADER: f"{{env:{SESSION_ENV}}}"},
         "models": {m.id: opencode_v2_model_entry(m) for m in models},
     }
 
@@ -613,10 +604,12 @@ def configure_pi(
         "api": "openai-completions",
         # pi runs a "!"-prefixed value as a shell command.
         "apiKey": f"!{shlex.join(token_helper)}" if token_helper else api_key,
-        # pi resolves "$VAR" headers strictly (errors when unset), so expand
-        # the session id in a shell that supplies a default.
-        "headers": {SESSION_HEADER: f"!echo ${{{SESSION_ENV}:-default}}"},
-        "compat": {"supportsDeveloperRole": False},
+        # Advertise pi's own session ID as x-session-id for gateway affinity.
+        "compat": {
+            "supportsDeveloperRole": False,
+            "sendSessionAffinityHeaders": True,
+            "sessionAffinityFormat": "openrouter",
+        },
         "models": [pi_model_entry(m) for m in models],
     }
     _write_json(path, config)
@@ -730,13 +723,6 @@ def build_codex_catalog(
     return {"models": [entry]}
 
 
-def _codex_session_headers() -> InlineTable:
-    # Codex sends the header only when the env var is set.
-    headers = tomlkit.inline_table()
-    headers[SESSION_HEADER] = SESSION_ENV
-    return headers
-
-
 def _codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
 
@@ -835,7 +821,6 @@ def configure_codex(
             "base_url": federated_url(base_url),
             **auth,
             "wire_api": "responses",
-            "env_http_headers": _codex_session_headers(),
         }
         assignments += [(m, base_provider_id) for m in responses_models]
     if chat_models:
@@ -844,7 +829,6 @@ def configure_codex(
             "base_url": federated_url(base_url),
             **auth,
             "wire_api": "chat",
-            "env_http_headers": _codex_session_headers(),
         }
         assignments += [(m, chat_provider_id) for m in chat_models]
     config["model_providers"] = providers
@@ -940,9 +924,6 @@ def codex_launch(
         f"{provider_path}.name": _toml_string(provider_name),
         f"{provider_path}.base_url": _toml_string(federated_url(base_url)),
         f"{provider_path}.wire_api": _toml_string(wire_api),
-        f"{provider_path}.env_http_headers": (
-            f'{{"{SESSION_HEADER}"="{SESSION_ENV}"}}'
-        ),
     }
     if not (
         _version_tuple(version) >= _CODEX_AUTH_COMMAND_VERSION
@@ -957,7 +938,6 @@ def codex_launch(
         args.extend(["--config", f"{key}={value}"])
     env = {
         "ALCF_API_KEY": api_key,
-        SESSION_ENV: os.environ.get(SESSION_ENV, "default"),
     }
     return env, args
 
@@ -1007,9 +987,8 @@ def configure_claude(
     first of ``models`` as the default for every model tier.
 
     By default a reusable ``alcf`` profile is written; use ``profile=None`` to
-    update the base settings. Claude Code settings cannot expand env vars, so
-    the session header is not written here: export
-    ``ANTHROPIC_CUSTOM_HEADERS="X-ALCF-Session-ID: ..."`` to send one.
+    update the base settings. Claude Code uses its native
+    ``X-Claude-Code-Session-Id`` header for session affinity.
     """
     path = (
         claude_profile_path(profile)

@@ -45,6 +45,8 @@ BASE_URL = "http://gateway.test/api/"
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ALCF_AI_MODEL", raising=False)
+    monkeypatch.delenv("ALCF_SESSION_ID", raising=False)
+    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
     return tmp_path
 
 
@@ -94,8 +96,11 @@ def test_select_models_orders_by_names_and_filters_endpoints() -> None:
 
 
 def test_configure_opencode_merges_into_existing_config(
-    home: Path, models: list[AgentModel]
+    home: Path,
+    models: list[AgentModel],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("ALCF_SESSION_ID", "legacy-must-not-be-used")
     path = home / ".config" / "opencode" / "opencode.jsonc"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"theme": "dark", "provider": {"other": {}}}))
@@ -108,7 +113,6 @@ def test_configure_opencode_merges_into_existing_config(
     assert provider["options"] == {
         "baseURL": "http://gateway.test/api/federated/v1",
         "apiKey": "tok",
-        "headers": {"X-ALCF-Session-ID": "{env:ALCF_SESSION_ID}"},
     }
     gpt = provider["models"]["openai/gpt-oss-120b"]
     assert gpt["name"] == "GPT-OSS 120B"
@@ -225,12 +229,18 @@ def test_configure_codex_token_helper(
         assert "auth" not in provider
 
 
-def test_configure_pi(home: Path, models: list[AgentModel]) -> None:
+def test_configure_pi(
+    home: Path, models: list[AgentModel], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ALCF_SESSION_ID", "legacy-must-not-be-used")
     path = configure_pi(BASE_URL, "tok", models)
     provider = json.loads(path.read_text())["providers"]["alcf-inference-service"]
     assert provider["baseUrl"] == "http://gateway.test/api/federated/v1"
-    assert provider["headers"] == {
-        "X-ALCF-Session-ID": "!echo ${ALCF_SESSION_ID:-default}"
+    assert "headers" not in provider
+    assert provider["compat"] == {
+        "supportsDeveloperRole": False,
+        "sendSessionAffinityHeaders": True,
+        "sessionAffinityFormat": "openrouter",
     }
     by_id = {m["id"]: m for m in provider["models"]}
     assert by_id["openai/gpt-oss-120b"]["api"] == "openai-responses"
@@ -277,8 +287,9 @@ def test_configure_codex_rejects_chat_only_selection_before_writing(
 
 
 def test_configure_codex_splits_providers_by_wire_api(
-    home: Path, models: list[AgentModel]
+    home: Path, models: list[AgentModel], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("ALCF_SESSION_ID", "legacy-must-not-be-used")
     path = configure_codex(
         BASE_URL,
         "tok",
@@ -292,7 +303,7 @@ def test_configure_codex_splits_providers_by_wire_api(
     assert providers["alcf-inference-service"]["wire_api"] == "responses"
     assert providers["alcf-inference-service-chat"]["wire_api"] == "chat"
     for provider in providers.values():
-        assert provider["env_http_headers"] == {"X-ALCF-Session-ID": "ALCF_SESSION_ID"}
+        assert "env_http_headers" not in provider
     assert config["model"] == "openai/gpt-oss-120b"
     assert config["model_provider"] == "alcf-inference-service"
 
@@ -437,7 +448,8 @@ def test_configure_codex_new_versions_drop_chat_only_models(
     assert not (home / ".codex" / "alcf-google-gemma-4-31B-it.config.toml").exists()
 
 
-def test_configure_claude(home: Path) -> None:
+def test_configure_claude(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALCF_SESSION_ID", "legacy-must-not-be-used")
     summaries = [ModelPublic.model_validate(m) for m in CATALOG_MODELS]
     models = select_models(summaries, [], AGENT_ENDPOINTS["claude"])
     path = home / ".claude" / "settings.json"
@@ -623,7 +635,7 @@ def test_configure_opencode_v2_schema(home: Path, models: list[AgentModel]) -> N
     assert provider["package"] == "@opencode/ai/providers/openai-compatible"
     assert provider["settings"]["baseURL"] == "http://gateway.test/api/federated/v1"
     assert provider["settings"]["apiKey"] == "alcf-ai-auto-refresh"
-    assert provider["headers"] == {"X-ALCF-Session-ID": "{env:ALCF_SESSION_ID}"}
+    assert "headers" not in provider
     assert set(provider["models"]) == {"openai/gpt-oss-120b", "google/gemma-4-31B-it"}
     assert not cached.exists()
 
@@ -890,7 +902,8 @@ def test_agent_run_opencode_uses_isolated_federated_config(
     assert config["model"] == ("alcf-inference-service-federated/openai/gpt-oss-120b")
     provider = config["provider"]["alcf-inference-service-federated"]
     assert provider["options"]["baseURL"] == "http://gateway.test/api/federated/v1"
-    assert calls[0]["env"]["ALCF_SESSION_ID"] == "default"
+    assert "headers" not in provider["options"]
+    assert "ALCF_SESSION_ID" not in calls[0]["env"]
     assert not (home / ".config" / "opencode" / "opencode.jsonc").exists()
 
 
@@ -945,6 +958,8 @@ def test_agent_run_codex_one_shot_and_responses_requirement(
         '"http://gateway.test/api/federated/v1"'
     ) in joined_args
     assert calls[0]["env"]["ALCF_API_KEY"] == "tok"
+    assert "env_http_headers" not in joined_args
+    assert "ALCF_SESSION_ID" not in calls[0]["env"]
     assert not (home / ".codex").exists()
 
     result = runner.invoke(
@@ -1110,6 +1125,8 @@ def test_agent_run_claude_profile_and_model_conflict(
         str(profile),
         "--verbose",
     ]
+    assert "ANTHROPIC_CUSTOM_HEADERS" not in calls[0]["env"]
+    assert "ALCF_SESSION_ID" not in calls[0]["env"]
 
     result = runner.invoke(
         cli,
@@ -1146,6 +1163,7 @@ def test_agent_run_aider_uses_federated_environment(
     assert calls[0]["env"]["OPENAI_API_BASE"] == "http://gateway.test/api/federated/v1"
     assert calls[0]["env"]["OPENAI_API_KEY"] == "tok"
     assert calls[0]["env"]["AIDER_MODEL"] == "openai/openai/gpt-oss-120b"
+    assert "ALCF_SESSION_ID" not in calls[0]["env"]
 
 
 def _add_default_model(

@@ -322,12 +322,12 @@ Agents refresh their access token by running `alcf-tokens get-token inference`
 token expires. If neither command can be found, the current token is embedded
 instead and you must re-run `agent configure` when it expires.
 
-Set `ALCF_SESSION_ID` to send an `X-ALCF-Session-ID` header, which lets
-backends reuse the prompt cache across a session's requests. Claude Code
-cannot read it from settings, so export
-`ANTHROPIC_CUSTOM_HEADERS="X-ALCF-Session-ID: $ALCF_SESSION_ID"` instead.
-Without a non-empty `X-ALCF-Session-ID`, the gateway uses the first non-empty
-of `X-Claude-Code-Session-Id`, `session-id` and `thread-id`.
+Claude Code, Codex, OpenCode, and pi supply their native session-affinity
+headers when available, letting backends reuse prompt caches across related
+requests. The gateway recognizes `X-Claude-Code-Session-Id`, `session-id`,
+`thread-id`, `X-Session-Id`, `x-session-affinity`, and
+`x-opencode-session`. Open WebUI can supply `X-OpenWebUI-Chat-Id` on its
+supported upstream connections when user information forwarding is enabled.
 
 ### Installing the latest client version
 
