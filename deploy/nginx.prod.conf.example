@@ -40,11 +40,9 @@ map $http_upgrade $connection_upgrade {
 
 # --- Client address and rate limits -----------------------------------------
 
-# The CELS front-end proxies forward requests to this host. The client address
-# is taken from X-Forwarded-For only when the request comes from one of these
-# proxies; otherwise $remote_addr stays the socket peer. Replace the
-# placeholders with the real front-end proxy addresses.
-set_real_ip_from <CELS-FRONT-END-PROXY-RANGE-1>;   # <-- placeholder
+set_real_ip_from <EDGE-TIER-VM-1>;                 # <-- placeholder, one per edge VM
+set_real_ip_from <EDGE-TIER-VM-2>;                 # <-- placeholder
+set_real_ip_from <CELS-FRONT-END-PROXY-RANGE-1>;   # <-- placeholder, until retired
 set_real_ip_from <CELS-FRONT-END-PROXY-RANGE-2>;   # <-- placeholder
 real_ip_header X-Forwarded-For;
 
@@ -58,7 +56,7 @@ limit_req_zone $binary_remote_addr zone=dashboard_limit:10m rate=20r/s;
 
 server {
     # reuseport: the kernel spreads new connections over the workers. Nearly
-    # all traffic arrives over a few long-lived connections from the CELS
+    # all traffic arrives over a few long-lived connections from the front-end
     # proxies, which without it pile onto one or two workers.
     listen 443 ssl reuseport;
     listen [::]:443 ssl reuseport;
@@ -68,6 +66,10 @@ server {
     # default), most chat requests were written to a temporary file under
     # /var/lib/nginx/body first, with a warning in error.log for each.
     client_body_buffer_size 1m;
+    # Requests per kept-alive client connection (nginx 1.18 defaults to 100).
+    # The edge tier reuses a pool of TLS connections to this host; at 100, each
+    # is closed and re-handshaken after 100 requests.
+    keepalive_requests 10000;
     charset utf-8;
     # No nginx version in error pages or the Server header.
     server_tokens off;

@@ -1,0 +1,55 @@
+scrape_configs:
+  # Edge nginx tier (deploy/proxy-tier/exporters.yml installs both exporters).
+  # Each VM is scraped on its own address, never the floating IP, so every
+  # series stays tied to one host and a stopped exporter shows up=0.
+  - job_name: proxy-node
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    honor_labels: false
+    follow_redirects: false
+    sample_limit: 5000
+    static_configs:
+      - targets: ["140.221.33.41:9100"]
+        labels:
+          exporter_type: node
+          node: nginx-vmw-18
+          node_class: proxy
+          instance: nginx-vmw-18
+      - targets: ["140.221.33.42:9100"]
+        labels:
+          exporter_type: node
+          node: nginx-vmw-19
+          node_class: proxy
+          instance: nginx-vmw-19
+      - targets: ["140.221.33.43:9100"]
+        labels:
+          exporter_type: node
+          node: nginx-vmw-20
+          node_class: proxy
+          instance: nginx-vmw-20
+
+  - job_name: proxy-nginx
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    honor_labels: false
+    follow_redirects: false
+    sample_limit: 500
+    static_configs:
+      - targets: ["140.221.33.41:9113"]
+        labels:
+          exporter_type: nginx
+          node: nginx-vmw-18
+          node_class: proxy
+          instance: nginx-vmw-18
+      - targets: ["140.221.33.42:9113"]
+        labels:
+          exporter_type: nginx
+          node: nginx-vmw-19
+          node_class: proxy
+          instance: nginx-vmw-19
+      - targets: ["140.221.33.43:9113"]
+        labels:
+          exporter_type: nginx
+          node: nginx-vmw-20
+          node_class: proxy
+          instance: nginx-vmw-20

@@ -257,7 +257,8 @@ docker compose up -d
 
 In prod the host's nginx terminates TLS and proxies to the replicas' loopback
 ports. The site config sets SSE-friendly buffering, rate limits per client
-address, and trusts `X-Forwarded-For` only from the front-end proxies.
+address, and trusts `X-Forwarded-For` only from the front-end proxies: the
+edge nginx tier, and the CELS proxies until that path is retired.
 
 ```bash
 sudo cp deploy/host/nginx.conf /etc/nginx/nginx.conf

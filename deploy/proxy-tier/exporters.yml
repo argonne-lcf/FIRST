@@ -1,0 +1,167 @@
+# Prometheus exporters on the edge nginx tier (nginx-vmw-18/19/20).
+#
+#   prometheus-node-exporter   :9100  OS metrics, plus systemd state of nginx/pacemaker/corosync/pcsd
+#   prometheus-nginx-exporter  :9113  nginx stub_status, read from a loopback-only server
+#
+#   ansible-playbook -i inventory.ini exporters.yml -K
+---
+- name: Prometheus exporters on the edge nginx tier
+  hosts: proxy_tier
+  become: true
+  serial: 1
+  any_errors_fatal: true
+
+  vars:
+    node_exporter_port: 9100
+    nginx_exporter_port: 9113
+    stub_status_listen: 127.0.0.1:8080
+    stub_status_conf: /etc/nginx/conf.d/stub-status.conf
+    systemd_units: (nginx|pacemaker|corosync|pcsd).service
+    check_only: "{{ ansible_check_mode }}"
+
+  handlers:
+    - name: Restart node exporter
+      ansible.builtin.systemd:
+        name: prometheus-node-exporter
+        state: restarted
+      ignore_errors: "{{ check_only }}"
+
+    - name: Restart nginx exporter
+      ansible.builtin.systemd:
+        name: prometheus-nginx-exporter
+        state: restarted
+      ignore_errors: "{{ check_only }}"
+
+  tasks:
+    # dbus is a Recommends of node-exporter that the systemd collector needs
+    - name: Install the exporters
+      ansible.builtin.apt:
+        name:
+          - prometheus-node-exporter
+          - prometheus-nginx-exporter
+          - dbus
+        install_recommends: false
+        update_cache: true
+        cache_valid_time: 3600
+        state: present
+
+    - name: Write the loopback stub_status server
+      ansible.builtin.copy:
+        dest: "{{ stub_status_conf }}"
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        content: |
+          # Managed by Ansible (deploy/proxy-tier/exporters.yml).
+          # For prometheus-nginx-exporter only. Loopback, so unreachable from outside.
+          server {
+              listen {{ stub_status_listen }};
+              server_name _;
+              access_log off;
+              location = /stub_status { stub_status; }
+              location / { return 404; }
+          }
+      register: stub_status
+
+    # Reload only a config nginx accepts
+    - name: Reload nginx with the stub_status server
+      when: stub_status is changed and not check_only
+      block:
+        - name: Test the nginx configuration
+          ansible.builtin.command: nginx -t
+          changed_when: false
+
+        - name: Reload nginx
+          ansible.builtin.systemd:
+            name: nginx
+            state: reloaded
+      rescue:
+        - name: Restore the previous stub_status file
+          ansible.builtin.copy:
+            src: "{{ stub_status.backup_file }}"
+            dest: "{{ stub_status_conf }}"
+            remote_src: true
+            mode: "0644"
+          when: stub_status.backup_file is defined
+
+        - name: Remove the new stub_status file
+          ansible.builtin.file:
+            path: "{{ stub_status_conf }}"
+            state: absent
+          when: stub_status.backup_file is not defined
+
+        - name: Stop here
+          ansible.builtin.fail:
+            msg: "nginx -t rejected {{ stub_status_conf }}; the change was undone and nginx was not reloaded."
+
+    - name: Configure node exporter
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus-node-exporter
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (deploy/proxy-tier/exporters.yml).
+          ARGS="--web.listen-address=:{{ node_exporter_port }} --collector.systemd --collector.systemd.unit-include={{ systemd_units }}"
+      notify: Restart node exporter
+
+    - name: Configure nginx exporter
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus-nginx-exporter
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (deploy/proxy-tier/exporters.yml).
+          ARGS="--web.listen-address=:{{ nginx_exporter_port }} --nginx.scrape-uri=http://{{ stub_status_listen }}/stub_status"
+      notify: Restart nginx exporter
+
+    - name: Enable the exporters on boot and start them
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - prometheus-node-exporter
+        - prometheus-nginx-exporter
+      ignore_errors: "{{ check_only }}"
+
+    - name: Apply flag changes now
+      ansible.builtin.meta: flush_handlers
+
+    # --- Verify what prod's Prometheus will scrape -------------------------------
+
+    - name: Read nginx exporter metrics
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ nginx_exporter_port }}/metrics"
+        return_content: true
+      register: nginx_metrics
+      until: nginx_metrics.status == 200
+      retries: 10
+      delay: 2
+      when: not check_only
+
+    - name: Check the nginx exporter reaches stub_status
+      ansible.builtin.assert:
+        that: nginx_metrics.content is search('(?m)^nginx_up 1$')
+        fail_msg: "nginx_up is not 1: the exporter cannot read http://{{ stub_status_listen }}/stub_status"
+        quiet: true
+      when: not check_only
+
+    - name: Read node exporter metrics
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ node_exporter_port }}/metrics"
+        return_content: true
+      register: node_metrics
+      until: node_metrics.status == 200
+      retries: 10
+      delay: 2
+      when: not check_only
+
+    - name: Check the node exporter sees nginx through systemd
+      ansible.builtin.assert:
+        that: node_metrics.content is search('(?m)^node_systemd_unit_state\{name="nginx\.service",state="active"[^}]*\} 1$')
+        fail_msg: "node_systemd_unit_state for nginx.service is missing: check the systemd collector and dbus"
+        quiet: true
+      when: not check_only
