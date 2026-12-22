@@ -25,6 +25,7 @@ SESSION_HEADERS = (
     "X-Session-Id",
     "x-session-affinity",
     "x-opencode-session",
+    "X-OpenWebUI-Chat-Id",
 )
 
 # Authenticated caller, set by the gateway on every upstream request. Pilot

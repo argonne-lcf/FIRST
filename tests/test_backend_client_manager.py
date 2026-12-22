@@ -365,6 +365,7 @@ async def test_segmentation_sends_caller_identity(
                 "X-Session-Id": "xs",
                 "x-session-affinity": "xa",
                 "x-opencode-session": "xo",
+                "X-OpenWebUI-Chat-Id": "owui",
                 "X-ALCF-Session-ID": "a",
             },
             "a",
@@ -372,6 +373,7 @@ async def test_segmentation_sends_caller_identity(
         ({"thread-id": "t", "session-id": "s", "x-claude-code-session-id": "c"}, "c"),
         ({"thread-id": "t", "session-id": "s"}, "s"),
         ({"thread-id": "t"}, "t"),
+        ({"X-OpenWebUI-Chat-Id": "chat-42"}, "chat-42"),
         (
             {
                 "X-Session-Id": "xs",

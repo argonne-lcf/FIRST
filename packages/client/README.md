@@ -325,7 +325,9 @@ instead and you must re-run `agent configure` when it expires.
 Claude Code, Codex, OpenCode, and pi supply their native session-affinity
 headers when available, letting backends reuse prompt caches across related
 requests. The gateway recognizes `X-Claude-Code-Session-Id`, `session-id`,
-`thread-id`, `X-Session-Id`, `x-session-affinity`, and `x-opencode-session`.
+`thread-id`, `X-Session-Id`, `x-session-affinity`, and
+`x-opencode-session`. Open WebUI can supply `X-OpenWebUI-Chat-Id` on its
+supported upstream connections when user information forwarding is enabled.
 
 ### Installing the latest client version
 
