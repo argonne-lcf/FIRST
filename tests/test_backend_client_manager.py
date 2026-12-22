@@ -362,6 +362,9 @@ async def test_segmentation_sends_caller_identity(
                 "thread-id": "t",
                 "session-id": "s",
                 "X-Claude-Code-Session-Id": "c",
+                "X-Session-Id": "xs",
+                "x-session-affinity": "xa",
+                "x-opencode-session": "xo",
                 "X-ALCF-Session-ID": "a",
             },
             "a",
@@ -369,9 +372,24 @@ async def test_segmentation_sends_caller_identity(
         ({"thread-id": "t", "session-id": "s", "x-claude-code-session-id": "c"}, "c"),
         ({"thread-id": "t", "session-id": "s"}, "s"),
         ({"thread-id": "t"}, "t"),
-        # Empty values, e.g. from an unset $ALCF_SESSION_ID, are passed over.
+        (
+            {
+                "X-Session-Id": "xs",
+                "x-session-affinity": "xa",
+                "x-opencode-session": "xo",
+            },
+            "xs",
+        ),
+        ({"x-session-affinity": "xa", "x-opencode-session": "xo"}, "xa"),
+        ({"x-opencode-session": "xo"}, "xo"),
+        # Empty values are passed over.
         ({"X-ALCF-Session-ID": "", "session-id": " ", "thread-id": "t"}, "t"),
+        ({"X-Session-Id": "", "x-session-affinity": " xa "}, "xa"),
         ({"X-ALCF-Session-ID": ""}, None),
+        (
+            {"X-Session-Id": "", "x-session-affinity": " ", "x-opencode-session": ""},
+            None,
+        ),
         ({}, None),
     ],
 )

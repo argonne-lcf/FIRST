@@ -14,13 +14,17 @@ from .token_estimation import TokenEstimate
 SESSION_HEADER = "X-ALCF-Session-ID"
 
 # Where the gateway looks for the session ID; the first non-empty one wins. Only
-# SESSION_HEADER is documented: the rest are what common agents already send. It
-# is always forwarded upstream as SESSION_HEADER.
+# SESSION_HEADER is documented for direct clients: the rest are native harness
+# session-affinity headers. The selected value is always forwarded upstream as
+# SESSION_HEADER.
 SESSION_HEADERS = (
     SESSION_HEADER,
     "X-Claude-Code-Session-Id",
     "session-id",
     "thread-id",
+    "X-Session-Id",
+    "x-session-affinity",
+    "x-opencode-session",
 )
 
 # Authenticated caller, set by the gateway on every upstream request. Pilot
