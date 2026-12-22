@@ -808,12 +808,22 @@ def configure_codex(
 
     responses_models = [m for m in models if m.supports_responses]
     chat_models = [m for m in models if not m.supports_responses]
+    default_model_id = str(config.get("model", ""))
+    replace_incompatible_default = responses_only and any(
+        m.id == default_model_id for m in chat_models
+    )
     if responses_only and chat_models:
         logger.warning(
             f"Codex {version} only supports the Responses API; skipping "
             f"{', '.join(m.id for m in chat_models)}"
         )
         chat_models = []
+
+    if responses_only and not responses_models:
+        raise typer.BadParameter(
+            f"No selected models support the Responses API required by Codex {version}.",
+            param_hint="--model",
+        )
 
     providers = config.get("model_providers", tomlkit.table())
     assignments: list[tuple[AgentModel, str]] = []
@@ -839,10 +849,22 @@ def configure_codex(
         assignments += [(m, chat_provider_id) for m in chat_models]
     config["model_providers"] = providers
 
-    # Pick a default model only when the user hasn't already configured one.
-    if assignments and "model" not in config:
-        config["model"] = assignments[0][0].id
-        config["model_provider"] = assignments[0][1]
+    # Preserve existing models unless Codex can no longer serve the default.
+    if assignments:
+        if "model" not in config or replace_incompatible_default:
+            config["model"] = assignments[0][0].id
+            config["model_provider"] = assignments[0][1]
+            if replace_incompatible_default:
+                logger.warning(
+                    f"Replacing incompatible default model {default_model_id!r} "
+                    f"with {assignments[0][0].id!r} for Codex {version}."
+                )
+        elif provider_id is not None:
+            model_id = str(config["model"])
+            config["model_provider"] = next(
+                (provider for model, provider in assignments if model.id == model_id),
+                assignments[0][1],
+            )
 
     catalog_paths: dict[tuple[str, str], Path] = {}
     try:
@@ -905,16 +927,28 @@ def codex_launch(
         PROVIDER_NAME if responses else f"{PROVIDER_NAME} (Chat Completions)"
     )
     provider_path = tomlkit.key(["model_providers", provider]).as_string()
+    try:
+        existing_provider = (
+            _load_toml(_codex_home() / "config.toml")
+            .get("model_providers", {})
+            .get(provider, {})
+        )
+    except ConfigLoadError:
+        existing_provider = {}
     overrides = {
         "model_provider": _toml_string(provider),
         f"{provider_path}.name": _toml_string(provider_name),
         f"{provider_path}.base_url": _toml_string(federated_url(base_url)),
         f"{provider_path}.wire_api": _toml_string(wire_api),
-        f"{provider_path}.env_key": _toml_string("ALCF_API_KEY"),
         f"{provider_path}.env_http_headers": (
             f'{{"{SESSION_HEADER}"="{SESSION_ENV}"}}'
         ),
     }
+    if not (
+        _version_tuple(version) >= _CODEX_AUTH_COMMAND_VERSION
+        and "auth" in existing_provider
+    ):
+        overrides[f"{provider_path}.env_key"] = _toml_string("ALCF_API_KEY")
     if model.context_window:
         overrides["model_context_window"] = str(model.context_window)
 

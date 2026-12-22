@@ -440,6 +440,23 @@ def test_error_panel_on_gateway_error(monkeypatch: pytest.MonkeyPatch) -> None:
     assert exc.value.code == 1
 
 
+def test_error_panel_on_os_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def raise_permission_error() -> None:
+        raise PermissionError("credential store denied")
+
+    monkeypatch.setattr(cli_module, "cli", raise_permission_error)
+
+    with pytest.raises(SystemExit) as exc:
+        cli_module.main()
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "credential store denied" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_sam3_submit_image_cli(gateway: FakeGateway, tmp_path: Path) -> None:
     import base64
     import gzip

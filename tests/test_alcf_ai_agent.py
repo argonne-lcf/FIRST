@@ -22,6 +22,7 @@ from alcf_ai.agent import (
     ConfigLoadError,
     ModelCapabilities,
     build_codex_catalog,
+    codex_launch,
     configure_claude,
     configure_codex,
     configure_opencode,
@@ -255,6 +256,26 @@ def _fake_catalog(version: str) -> tuple[dict[str, Any], str]:
     )
 
 
+def test_configure_codex_rejects_chat_only_selection_before_writing(
+    home: Path, models: list[AgentModel]
+) -> None:
+    chat_only = [m for m in models if m.id == "google/gemma-4-31B-it"]
+    path = home / ".codex" / "alcf.config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("model = 'keep-me'\n")
+
+    with pytest.raises(typer.BadParameter, match="Responses API"):
+        configure_codex(
+            BASE_URL,
+            "tok",
+            chat_only,
+            version="0.149.1",
+            fetch_catalog=_fake_catalog,
+        )
+
+    assert path.read_text() == "model = 'keep-me'\n"
+
+
 def test_configure_codex_splits_providers_by_wire_api(
     home: Path, models: list[AgentModel]
 ) -> None:
@@ -293,10 +314,26 @@ def test_configure_codex_splits_providers_by_wire_api(
     assert (home / ".codex" / "alcf-google-gemma-4-31B-it.config.toml").exists()
 
 
+@pytest.mark.parametrize(
+    ("default_model", "expected_provider"),
+    [
+        ("openai/gpt-oss-120b", "custom.example"),
+        ("google/gemma-4-31B-it", "custom.example-chat"),
+    ],
+)
 def test_configure_codex_custom_provider_id(
-    home: Path, models: list[AgentModel]
+    home: Path,
+    models: list[AgentModel],
+    default_model: str,
+    expected_provider: str,
 ) -> None:
-    path = configure_codex(
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        f'model = "{default_model}"\nmodel_provider = "alcf-inference-service"\n'
+    )
+
+    configure_codex(
         BASE_URL,
         "tok",
         models,
@@ -307,7 +344,8 @@ def test_configure_codex_custom_provider_id(
     )
 
     config = tomlkit.parse(path.read_text())
-    assert config["model_provider"] == "custom.example"
+    assert config["model"] == default_model  # user's model choice preserved
+    assert config["model_provider"] == expected_provider
     assert config["model_providers"]["custom.example"]["wire_api"] == "responses"
     assert config["model_providers"]["custom.example-chat"]["wire_api"] == "chat"
 
@@ -340,6 +378,42 @@ def test_input_modalities_filtered_to_agent_schema() -> None:
     assert "input" not in pi_model_entry(video_only)
     codex = build_codex_catalog(upstream, prompt, video_only, "0.90.0")
     assert codex["models"][0]["input_modalities"] == ["text"]
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "expected_provider"),
+    [(None, "alcf-inference-service"), ("custom.example", "custom.example")],
+)
+def test_configure_codex_replaces_incompatible_existing_default(
+    home: Path,
+    models: list[AgentModel],
+    provider_id: str | None,
+    expected_provider: str,
+) -> None:
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        'model = "google/gemma-4-31B-it"\n'
+        'model_provider = "alcf-inference-service-chat"\n'
+    )
+
+    configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version="0.100.0",
+        fetch_catalog=_fake_catalog,
+        profile=None,
+        provider_id=provider_id,
+    )
+
+    config = tomlkit.parse(path.read_text())
+    assert config["model"] == "openai/gpt-oss-120b"
+    assert config["model_provider"] == expected_provider
+    assert f"{expected_provider}-chat" not in config["model_providers"]
+    assert config["model_catalog_json"] == str(
+        home / ".codex" / "catalogs" / "openai-gpt-oss-120b.json"
+    )
 
 
 def test_configure_codex_new_versions_drop_chat_only_models(
@@ -455,6 +529,49 @@ def test_agent_configure_cli(
         "openai/gpt-oss-120b"
     ]
     assert config["plugin"] == [["alcf-ai-opencode-plugin", {"tokenHelper": HELPER}]]
+
+
+@pytest.mark.parametrize("agent", ["opencode", "codex", "pi", "claude"])
+def test_agent_configure_unknown_model_is_a_parameter_error(
+    home: Path,
+    sdk_client: InferenceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+
+    result = CliRunner().invoke(
+        cli, ["agent", "configure", agent, "--model", "does-not-exist"]
+    )
+
+    assert result.exit_code == 2
+    assert "Unknown or inaccessible model(s): does-not-exist" in _plain_output(
+        result.output
+    )
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_agent_configure_invalid_profile_skips_auth(
+    home: Path,
+    sdk_client: InferenceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+
+    def unexpected_auth(_service: str) -> str:
+        raise AssertionError(
+            "credentials should not be requested for an invalid profile"
+        )
+
+    monkeypatch.setattr("alcf_ai.commands.agent.get_access_token", unexpected_auth)
+
+    result = CliRunner().invoke(
+        cli, ["agent", "configure", agent, "--profile", "bad/profile"]
+    )
+
+    assert result.exit_code == 2
+    assert "profile names must start" in _plain_output(result.output).lower()
 
 
 @pytest.mark.parametrize("agent", ["opencode", "pi"])
@@ -836,6 +953,47 @@ def test_agent_run_codex_one_shot_and_responses_requirement(
     assert result.exit_code == 2
     assert "does not support the Responses API" in _plain_output(result.output)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("existing_auth", "version", "preserve_command"),
+    [
+        ("command", "0.134.0", True),
+        ("command", "0.117.9", False),
+        ("bearer", "0.134.0", False),
+    ],
+)
+def test_codex_launch_uses_safe_authentication(
+    home: Path,
+    models: list[AgentModel],
+    existing_auth: str,
+    version: str,
+    preserve_command: bool,
+) -> None:
+    provider = "alcf-inference-service"
+    config_path = home / ".codex" / "config.toml"
+    config_path.parent.mkdir()
+    if existing_auth == "command":
+        config_path.write_text(
+            f"[model_providers.{provider}.auth]\n"
+            'command = "alcf-tokens"\nargs = ["get-token", "inference"]\n'
+        )
+    else:
+        config_path.write_text(
+            f'[model_providers.{provider}]\nexperimental_bearer_token = "stale-token"\n'
+        )
+    original = config_path.read_text()
+    model = next(m for m in models if m.id == "openai/gpt-oss-120b")
+
+    env, args = codex_launch(BASE_URL, "new-token", model, version=version)
+
+    joined_args = "\n".join(args)
+    env_key = f'model_providers.{provider}.env_key="ALCF_API_KEY"'
+    assert (env_key not in joined_args) is preserve_command
+    assert "experimental_bearer_token" not in joined_args
+    assert "new-token" not in joined_args
+    assert env["ALCF_API_KEY"] == "new-token"
+    assert config_path.read_text() == original
 
 
 def test_agent_run_codex_custom_provider_id(

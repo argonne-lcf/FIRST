@@ -299,10 +299,19 @@ def configure(
         )
     profile_name = None if no_profile else profile
 
+    # Reject invalid profile names before discovery and credential acquisition.
+    if profile_name is not None and agent == "codex":
+        _codex_profile_path(profile_name)
+    elif profile_name is not None and agent == "claude":
+        claude_profile_path(profile_name)
+
     client = get_client(ctx)
     endpoints = AGENT_ENDPOINTS[agent]
     catalog = client.catalog.models()
-    selected = select_models(catalog, models or [], endpoints)
+    try:
+        selected = select_models(catalog, models or [], endpoints)
+    except ValueError as err:
+        raise typer.BadParameter(str(err), param_hint="--model") from err
     if models is None:
         preferred = default_model_name()
         preferred_ids = {

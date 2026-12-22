@@ -137,6 +137,9 @@ def main() -> None:
     except (AuthError, TimeoutError) as exc:
         _print_error(type(exc).__name__, str(exc))
         sys.exit(1)
+    except OSError as exc:
+        _print_error(type(exc).__name__, str(exc))
+        sys.exit(1)
 
 
 def _print_error(title: str, message: str, info: dict[str, Any] | None = None) -> None:
