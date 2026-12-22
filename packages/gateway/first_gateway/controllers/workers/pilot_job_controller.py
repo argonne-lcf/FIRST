@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 _RPC_TIMEOUT = SCHEDULER_RPC_TIMEOUT
 _DYING_STATES = frozenset({SchedulerJobState.exiting.value})
 _GONE_STATES = frozenset({SchedulerJobState.gone.value})
+# Opens the deletion_reason of a pilot we retired for being idle. The health
+# alerter matches it to tell our own shutdowns from unexpected job exits.
+IDLE_REASON = "Idle for"
 _SUBMISSION_CAPACITY_STATES = [
     SchedulerJobState.queued.value,
     SchedulerJobState.starting.value,
@@ -100,7 +103,7 @@ class PilotJobController(Controller):
                 )
                 await self._mark_idle_deletion(
                     job,
-                    f"Idle for {idle_min:.0f} min with no live replicas "
+                    f"{IDLE_REASON} {idle_min:.0f} min with no live replicas "
                     f"(limit {pilot_config.pilot_max_idle_time_min} min).",
                 )
                 return

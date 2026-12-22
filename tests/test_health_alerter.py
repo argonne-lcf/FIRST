@@ -8,6 +8,7 @@ Redis) and the real SQL in each check function.
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -46,6 +47,7 @@ from first_gateway.controllers.workers.health_alerter.checks import (
     check_quarantined_nodes,
     check_static_deployment,
 )
+from first_gateway.controllers.workers.health_alerter.faults import recent_faults
 from first_gateway.controllers.workers.health_alerter.slack import (
     build_alert_blocks,
 )
@@ -433,6 +435,22 @@ def _digest_posted(mock_post: AsyncMock) -> bool:
     )
 
 
+def _pd(name: str, **kwargs: Any) -> PilotDeployment:
+    return PilotDeployment(
+        name=name,
+        cluster_name="cl",
+        model_name="mdl",
+        launch_template_name=LAUNCH_TEMPLATE_NAME,
+        router_params={},
+        scaling_strategy=None,
+        min_replicas=0,
+        max_replicas=2,
+        launch_spec={},
+        prometheus_scrape_interval_sec=30,
+        **kwargs,
+    )
+
+
 async def _boom_check(client_state: object) -> list[Observation]:
     raise RuntimeError("kaboom in check")
 
@@ -701,6 +719,148 @@ async def test_daily_digest_names_clusters_and_deployments(
 
 
 # ---------------------------------------------------------------------------
+# Fault advisory tests
+# ---------------------------------------------------------------------------
+
+T0 = datetime(2025, 1, 1, 1, 0, 0, tzinfo=timezone.utc)
+
+
+def _failed_replica(
+    name: str, stopped_at: datetime, state: ReplicaState = ReplicaState.error
+) -> PilotReplica:
+    """A failed replica the drainer has already cleaned up."""
+    return PilotReplica(
+        name=name,
+        pilot_deployment_name="pd1",
+        state=state.value,
+        state_message=f"Model replica {name} exited unexpectedly with code 1:\nlog tail",
+        stopped_at=stopped_at,
+        deleted_at=stopped_at,
+    )
+
+
+def _ended_job(name: str, ran_min: int, reason: str) -> PilotJob:
+    """A 10h job that ended an hour into the window after running `ran_min`."""
+    ended = T0 + timedelta(hours=1)
+    return PilotJob(
+        name=name,
+        cluster_name="cl",
+        walltime_min=600,
+        num_nodes=1,
+        gpus_per_node=4,
+        time_started=ended - timedelta(minutes=ran_min),
+        scheduled_deletion_at=ended,
+        deletion_reason=reason,
+        deleted_at=ended,
+    )
+
+
+async def test_recent_faults(
+    db: async_sessionmaker[AsyncSession], redis: Redis
+) -> None:
+    alerter = _make_alerter(db, redis)
+    until = T0 + timedelta(hours=6)
+    async with db.begin() as sess:
+        await _seed_parents(sess)
+        sess.add(_pd("pd1"))
+        await sess.flush()
+        sess.add_all(
+            [
+                _failed_replica("r-before", T0),  # the previous window's
+                _failed_replica("r1", T0 + timedelta(hours=1)),
+                _failed_replica("r2", until),
+                _failed_replica(
+                    "r3", T0 + timedelta(hours=2), ReplicaState.start_timeout
+                ),
+                _failed_replica(
+                    "r-normal", T0 + timedelta(hours=2), ReplicaState.terminated
+                ),
+                _ended_job("j-early", 290, "Scheduler job is exiting."),
+                _ended_job("j-walltime", 595, "Scheduler job is exiting."),
+                _ended_job("j-idle", 290, "Idle for 60 min with no live replicas."),
+            ]
+        )
+
+    faults = await recent_faults(alerter.client_state, T0, until)
+    assert [f.summary for f in faults] == [
+        "pd1: 2 replicas error (last: Model replica exited unexpectedly with code 1)",
+        "pd1: 1 replica start_timeout "
+        "(last: Model replica exited unexpectedly with code 1)",
+        "Cluster cl: 1 pilot job ended early (last: 5h before walltime)",
+    ]
+    assert "log tail" in faults[0].detail
+    assert "j-early" in faults[2].detail
+
+    async with db.begin() as sess:
+        await sess.execute(sa.update(Cluster).values(maintenance_notice="PM today"))
+    assert await recent_faults(alerter.client_state, T0, until) == []
+
+
+async def test_fault_advisory_posts_once_per_interval(
+    db: async_sessionmaker[AsyncSession], redis: Redis
+) -> None:
+    """Batched at the interval, retried after a failed post, silent when empty."""
+    alerter = _make_alerter(db, redis)
+    async with db.begin() as sess:
+        await _seed_parents(sess)
+        sess.add(_pd("pd1"))
+        await sess.flush()
+        sess.add_all(
+            [
+                _failed_replica("r-old", T0 - timedelta(hours=1)),
+                _failed_replica("r1", T0 + timedelta(hours=1)),
+            ]
+        )
+
+    with (
+        patch.object(alerter, "_post_message", new_callable=AsyncMock) as mock_post,
+        patch(
+            "first_gateway.controllers.workers.health_alerter.worker.CHECK_REGISTRY",
+            [],
+        ),
+    ):
+        mock_post.return_value = FAKE_TS
+        await alerter.poll(T0)  # opens the window; r-old is not reported
+        await alerter.poll(T0 + timedelta(hours=5))
+        mock_post.assert_not_called()
+
+        mock_post.return_value = None
+        await alerter.poll(T0 + timedelta(hours=6))
+        assert (await _redis_state(redis)).last_fault_report == T0
+
+        mock_post.reset_mock()
+        mock_post.return_value = FAKE_TS
+        t_posted = T0 + timedelta(hours=6, minutes=2)
+        await alerter.poll(t_posted)
+        parent, thread = mock_post.call_args_list
+        assert parent.kwargs["text"] == "🟡 Replica and pilot faults, last 6h"
+        assert "pd1: 1 replica error" in parent.args[0][1]["text"]["text"]
+        assert thread.kwargs["thread_ts"] == FAKE_TS
+        assert (await _redis_state(redis)).committed == {}
+
+        mock_post.reset_mock()
+        # A second, fault-free window (before the 13:00 digest hour ends it).
+        with patch.object(alerter, "DAILY_HOUR_UTC", 24):
+            t_quiet = t_posted + timedelta(hours=6)
+            await alerter.poll(t_quiet)
+        mock_post.assert_not_called()
+        assert (await _redis_state(redis)).last_fault_report == t_quiet
+
+
+async def test_fault_query_failure_does_not_abort_poll(
+    db: async_sessionmaker[AsyncSession], redis: Redis
+) -> None:
+    alerter = _make_alerter(db, redis)
+    state = HealthAlertState(last_fault_report=T0)
+    with patch(
+        "first_gateway.controllers.workers.health_alerter.worker.recent_faults",
+        side_effect=RuntimeError("db down"),
+    ):
+        await alerter._report_faults(state, T0 + timedelta(hours=6))
+    assert state.last_fault_report == T0
+
+
+# ---------------------------------------------------------------------------
 # Slack Web API + threading tests
 # ---------------------------------------------------------------------------
 
@@ -940,7 +1100,7 @@ async def test_maintenance_suppresses_lost_deployments_and_replicas(
                 min_replicas=0,
                 max_replicas=2,
                 launch_spec={},
-                state=PilotDeploymentState.degraded.value,
+                state=PilotDeploymentState.failed.value,
                 prometheus_scrape_interval_sec=30,
             )
         )
@@ -1140,6 +1300,17 @@ async def test_check_pilot_deployment_state(
     state_obs = [o for o in obs if "/state" in o.key]
     assert len(state_obs) == 1
     assert state_obs[0].severity == "crit"
+
+
+async def test_check_pilot_deployment_degraded_is_silent(
+    db: async_sessionmaker[AsyncSession], redis: Redis
+) -> None:
+    alerter = _make_alerter(db, redis)
+    async with db.begin() as sess:
+        await _seed_parents(sess)
+        sess.add(_pd("pd1", state=PilotDeploymentState.degraded.value))
+
+    assert await check_pilot_deployment(alerter.client_state) == []
 
 
 async def test_check_pilot_deployment_halted(

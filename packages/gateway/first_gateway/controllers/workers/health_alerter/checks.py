@@ -76,11 +76,12 @@ _BAD_REPLICA_STATES = {
 }
 
 # PilotDeployment states worth alerting on, and their severity. States absent
-# from this map (healthy, starting, offline) are omitted; recovery is by absence.
+# from this map (healthy, degraded, starting, offline) are omitted; recovery is by
+# absence. `degraded` is only ready < desired, which every scale-up and walltime
+# replacement passes through.
 _PILOT_DEPLOYMENT_SEVERITY: dict[str, Severity] = {
     PilotDeploymentState.failed.value: "crit",
     PilotDeploymentState.halted.value: "crit",
-    PilotDeploymentState.degraded.value: "warn",
     PilotDeploymentState.stopping.value: "info",
     PilotDeploymentState.awaiting_capacity.value: "info",
 }
@@ -371,8 +372,8 @@ async def check_pilot_deployment(client_state: ClientState) -> list[Observation]
 
     for d in deps:
         sev = _PILOT_DEPLOYMENT_SEVERITY.get(d.state)
-        # Losing replicas is expected while the cluster is under maintenance.
-        if d.state == PilotDeploymentState.degraded and d.cluster_name in maintenance:
+        # Losing every replica is expected while the cluster is under maintenance.
+        if d.state == PilotDeploymentState.failed and d.cluster_name in maintenance:
             sev = None
         if d.state == PilotDeploymentState.halted:
             obs.append(

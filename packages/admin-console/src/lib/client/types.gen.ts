@@ -541,6 +541,10 @@ export type DeploymentConfig = {
    * Maintenance Notice
    */
   maintenance_notice?: string | null;
+  /**
+   * Blocked
+   */
+  blocked?: string | null;
 };
 
 export type FieldChange = [unknown, unknown];
@@ -688,6 +692,10 @@ export type HealthAlertState = {
    * Last Daily Report
    */
   last_daily_report?: string | null;
+  /**
+   * Last Fault Report
+   */
+  last_fault_report?: string | null;
   /**
    * Reported Failures
    */

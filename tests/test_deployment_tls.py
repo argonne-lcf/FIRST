@@ -82,6 +82,7 @@ def test_prometheus_site_scrapes_live_in_fragments() -> None:
     assert [path.name for path in fragments if path.name != "minerva-compute.yml"] == [
         "minerva-login01-node.yml",
         "minerva-login03-node.yml",
+        "proxy-tier.yml",
         "tara-pilot-node.yml",
     ]
     tara = _config("deploy", "prometheus-scrape.d", "tara-pilot-node.yml")

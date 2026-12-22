@@ -104,4 +104,5 @@ class HealthAlertState(BaseModel):
     committed: dict[str, CommittedAlert] = {}  # what has been confirmed sent to slack
     staging: dict[str, StagedTransition] = {}  # upcoming flushes
     last_daily_report: str | None = None  # "YYYY-MM-DD" (UTC) digest dedup
+    last_fault_report: datetime | None = None  # end of the last advisory window
     reported_failures: dict[str, str] = {}  # check_function -> error message

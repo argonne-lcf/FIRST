@@ -61,6 +61,14 @@ class FlushPlan:
     recoveries: list[StagedTransition]  # status == ""
 
 
+@dataclass(frozen=True)
+class Fault:
+    """One line of the periodic fault advisory; `detail` goes in its thread."""
+
+    summary: str
+    detail: str = ""
+
+
 @dataclass
 class DigestRow:
     """One named resource line in the daily digest.

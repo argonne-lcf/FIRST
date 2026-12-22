@@ -6,7 +6,7 @@ from first_common.schema.resources.runtime import (
     Severity,
     StagedTransition,
 )
-from first_gateway.controllers.workers.health_alerter.types import DigestRow
+from first_gateway.controllers.workers.health_alerter.types import DigestRow, Fault
 
 _SEVERITY_ICON: dict[Severity, str] = {"crit": "🔴", "warn": "🟡", "info": "ℹ️"}
 _SEVERITY_RANK: list[Severity] = ["crit", "warn", "info"]
@@ -87,6 +87,16 @@ def build_alert_blocks(
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
 
     return blocks
+
+
+def build_fault_blocks(faults: list[Fault], hours: int) -> list[dict[str, Any]]:
+    """The periodic advisory: faults whose replacements need no action."""
+    header = f"🟡 Replica and pilot faults, last {hours}h"
+    lines = ["Replaced automatically:", *(f"  • {f.summary}" for f in faults)]
+    return [
+        {"type": "header", "text": {"type": "plain_text", "text": header}},
+        _mrkdwn(_truncate("\n".join(lines))),
+    ]
 
 
 def _digest_section(

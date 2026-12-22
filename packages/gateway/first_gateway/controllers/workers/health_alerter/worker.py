@@ -20,10 +20,12 @@ from first_gateway.controllers.workers.health_alerter.checks import (
     CHECK_REGISTRY,
     Check,
 )
+from first_gateway.controllers.workers.health_alerter.faults import recent_faults
 from first_gateway.controllers.workers.health_alerter.redact import Redactor
 from first_gateway.controllers.workers.health_alerter.slack import (
     build_alert_blocks,
     build_digest_blocks,
+    build_fault_blocks,
     build_thread_blocks,
 )
 from first_gateway.controllers.workers.health_alerter.types import (
@@ -155,7 +157,8 @@ def advance(
 
 
 class HealthAlerter(Worker):
-    """Emits Slack health alerts (degradations, recoveries, daily digest)."""
+    """Emits Slack health alerts (degradations, recoveries, fault advisory,
+    daily digest)."""
 
     poll_interval = 120.0
     wakeup_channels: ClassVar[list[Any]] = []
@@ -163,6 +166,7 @@ class HealthAlerter(Worker):
     DEBOUNCE_S = 110.0
     CHECK_TIMEOUT_S = 30.0
     DAILY_HOUR_UTC = 13
+    FAULT_REPORT_INTERVAL = timedelta(hours=6)
 
     def __init__(
         self,
@@ -325,7 +329,10 @@ class HealthAlerter(Worker):
         # 4. Flush check-execution failures (new or changed error messages).
         await self._flush_failed_checks(state, results)
 
-        # 5. Daily digest.
+        # 5. Periodic advisory of faults healed by replacement.
+        await self._report_faults(state, now)
+
+        # 6. Daily digest.
         today = now.strftime("%Y-%m-%d")
         if now.hour >= self.DAILY_HOUR_UTC and state.last_daily_report != today:
             blocks = await self._build_daily_digest(observed, state.committed)
@@ -335,7 +342,7 @@ class HealthAlerter(Worker):
             ):
                 state.last_daily_report = today
 
-        # 6. Persist.
+        # 7. Persist.
         await self.client_state.redis_repo.set_health_alert_state(state)
 
     @staticmethod
@@ -387,6 +394,36 @@ class HealthAlerter(Worker):
                         if fn in detail_by_fn
                     ]
                     await self._post_thread(ts, details)
+
+    async def _report_faults(self, state: HealthAlertState, now: datetime) -> None:
+        """Post the faults since the last report, at most once per interval.
+
+        A window without faults closes silently. On a failed query or post it
+        stays open, so the next tick retries and covers the same faults.
+        """
+        since = state.last_fault_report
+        if since is None:
+            # First run: start the window here rather than report old faults.
+            state.last_fault_report = now
+            return
+        if now - since < self.FAULT_REPORT_INTERVAL:
+            return
+        try:
+            faults = await recent_faults(self.client_state, since, now)
+        except Exception:
+            # Must not abort the poll: alerts already posted this tick would go
+            # unrecorded and be sent again.
+            logger.exception("fault advisory query failed")
+            return
+        if faults:
+            hours = round((now - since).total_seconds() / 3600)
+            blocks = build_fault_blocks(faults, hours)
+            ts = await self._post_message(blocks, text=self._header_text(blocks))
+            if ts is None:
+                return
+            if ts:
+                await self._post_thread(ts, [(f.summary, f.detail) for f in faults])
+        state.last_fault_report = now
 
     async def _build_daily_digest(
         self, observed: list[Observation], committed: dict[str, CommittedAlert]

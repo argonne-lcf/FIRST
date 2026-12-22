@@ -863,7 +863,7 @@ debounced, threaded, and cleared on recovery.
 | Cluster health | A cluster's health check fails, or it enters maintenance (info) |
 | Pilot starts | A cluster has latched on consecutive pilot start failures |
 | Schedulers | A cluster's scheduler cannot be polled |
-| Pilot deployments | A deployment is `failed` or `halted` (crit) or `degraded` (warn) |
+| Pilot deployments | A deployment is `failed` or `halted`. `failed` usually means every replica is unhealthy; it is ignored during maintenance. |
 | Pilot jobs, replicas | A job or replica is stuck or unreachable |
 | Static deployments | A static backend is unhealthy |
 | Gateway errors | The gateway returns 500s, or a deployment fails at least half its dispatched attempts |
@@ -872,6 +872,13 @@ debounced, threaded, and cleared on recovery.
 | Client certificate | The gateway's client certificates expire within 30 days |
 | Host disk | A watched filesystem is over 70/80/90% full |
 | Log shipping | See [Log shipping](#log-shipping) |
+
+Faults that heal by replacement do not alert. Every 6 hours, if there were any,
+one advisory counts the replicas that ended in `error` or `start_timeout` and
+the pilot jobs that ended more than 10 minutes before their walltime, with the
+last error in its thread. It has no recovery message. Idle pilots that the
+controller retired and clusters under maintenance are left out. `degraded`
+deployments appear only in the daily digest.
 
 Disk alerts see only filesystems mounted into the controller under
 `/run/disk-watch/<label>`: `docker-data` (Docker's data root) and `checkout`
