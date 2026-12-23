@@ -91,6 +91,10 @@ def upload(
 ) -> None:
     """Copy a file or directory into your staging area."""
     src = source_path(src, from_collection_id)
+    if from_collection_id is None and src.is_dir() and not recursive:
+        raise typer.BadParameter(
+            f"{src} is a directory; pass -r to copy it", param_hint="SRC"
+        )
     result = get_client(ctx).staging.stage_in(
         src,
         dst or Path(src.name),

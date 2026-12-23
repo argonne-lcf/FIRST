@@ -1,15 +1,19 @@
 import os
 import subprocess
+from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
 from alcf_tokens.auth import get_access_token
 from click.core import ParameterSource
-from rich.table import Table
+
+from first_common.errors import NotFound
 
 from ..agent import (
     _AUTO_APPROVE_OVERWRITES,
     AGENT_ENDPOINTS,
+    OPENCODE_PROVIDER_KEY,
+    PROVIDER_KEY,
     Agent,
     AgentModel,
     ConfigLoadError,
@@ -18,27 +22,31 @@ from ..agent import (
     claude_environment,
     claude_profile_path,
     codex_launch,
+    codex_launch_catalog,
     codex_version,
     configure_claude,
     configure_codex,
     configure_opencode,
     configure_pi,
+    legacy_codex_profiles,
     opencode_environment,
     require_codex_profile_version,
     select_models,
     token_helper_command,
     validate_provider_id,
+    warn_if_legacy,
 )
 from ..client import INFERENCE_SERVICE
-from ._shared import console, default_model_name, err_console, fmt_int, get_client
+from ._shared import (
+    console,
+    default_model_name,
+    err_console,
+    fmt_int,
+    get_client,
+    model_for,
+)
 
 cli = typer.Typer(no_args_is_help=True)
-
-
-def _api(agent: Agent, m: AgentModel) -> str:
-    if agent == "claude":
-        return "messages"
-    return "responses" if m.supports_responses else "chat"
 
 
 LaunchAgent = Literal["claude", "opencode", "codex", "aider"]
@@ -48,6 +56,16 @@ def _is_default_parameter(ctx: typer.Context, name: str) -> bool:
     """Compare across Typer's vendored and Click's external ParameterSource enums."""
     source = ctx.get_parameter_source(name)
     return source is None or source.name == ParameterSource.DEFAULT.name
+
+
+def _reject_removed_options(args: list[str]) -> None:
+    """Unknown options are forwarded to the agent, so catch 0.x ones here."""
+    if any(a.split("=")[0] == "--default-cluster" for a in args):
+        raise typer.BadParameter(
+            "removed in alcf-ai 1.0. The gateway now chooses the cluster; to pin "
+            "one, use --deployment (see `alcf-ai deployments ls`)",
+            param_hint="--default-cluster",
+        )
 
 
 def _launch_model(ctx: typer.Context, agent: LaunchAgent, model: str) -> AgentModel:
@@ -96,11 +114,21 @@ def run(
             help="Load a Claude or Codex settings profile instead of one-off overrides",
         ),
     ] = None,
+    deployment: Annotated[
+        str | None,
+        typer.Option(
+            "--deployment",
+            "-d",
+            help="Pin the agent to one deployment (see `alcf-ai deployments ls`) "
+            "instead of letting the gateway choose",
+        ),
+    ] = None,
 ) -> None:
     """Run an agent with ALCF configuration, without editing config files.
 
     Additional arguments after ``--`` are forwarded to the agent.
     """
+    _reject_removed_options(ctx.args)
     if agent not in ("opencode", "codex"):
         if not _is_default_parameter(ctx, "provider_id"):
             raise typer.BadParameter(
@@ -129,8 +157,22 @@ def run(
                 "Configure the profile to change its provider ID",
                 param_hint="--provider-id",
             )
+        if deployment is not None:
+            raise typer.BadParameter(
+                "--profile cannot be combined with --deployment",
+                param_hint="--deployment",
+            )
 
-    model_name = model or default_model_name()
+    if deployment is not None:
+        try:
+            model_name = model_for(ctx, model, deployment)
+        except NotFound as err:
+            raise typer.BadParameter(str(err), param_hint="--deployment") from err
+    else:
+        model_name = model or default_model_name()
+    reconfigure = (
+        f"Run `alcf-ai agent configure {agent} --profile {profile}` to upgrade it."
+    )
     env = os.environ.copy()
     launch_args: list[str] = []
     match agent:
@@ -143,6 +185,7 @@ def run(
                         f"run `alcf-ai agent configure claude --profile {profile}` first",
                         param_hint="--profile",
                     )
+                warn_if_legacy(profile_path, reconfigure)
                 launch_args = ["--settings", str(profile_path)]
             else:
                 selected = _launch_model(ctx, agent, model_name)
@@ -151,6 +194,7 @@ def run(
                         str(client.base_url),
                         get_access_token(INFERENCE_SERVICE),
                         selected,
+                        deployment=deployment,
                     )
                 )
         case "opencode":
@@ -162,6 +206,7 @@ def run(
                     selected,
                     token_helper=token_helper_command(),
                     provider_id=provider_id,
+                    deployment=deployment,
                 )
             )
         case "codex":
@@ -176,15 +221,19 @@ def run(
                             param_hint="--profile",
                         )
                     require_codex_profile_version(codex_version())
+                    warn_if_legacy(profile_path, reconfigure)
                     launch_args = ["--profile", profile]
                 else:
                     selected = _launch_model(ctx, agent, model_name)
+                    version = codex_version()
                     codex_env, launch_args = codex_launch(
                         str(client.base_url),
                         get_access_token(INFERENCE_SERVICE),
                         selected,
-                        version=codex_version(),
+                        version=version,
                         provider_id=provider_id,
+                        deployment=deployment,
+                        catalog_path=codex_launch_catalog(selected, version),
                     )
                     env.update(codex_env)
             except (
@@ -202,14 +251,66 @@ def run(
                     str(client.base_url),
                     get_access_token(INFERENCE_SERVICE),
                     selected,
+                    deployment=deployment,
                 )
             )
 
     try:
         os.execvpe(agent, [agent, *launch_args, *ctx.args], env)
+    except FileNotFoundError as err:
+        typer.echo(f"{agent} is not installed (not found on your PATH)", err=True)
+        raise typer.Exit(127) from err
     except OSError as err:
         typer.echo(f"Could not execute {agent}: {err}", err=True)
         raise typer.Exit(1) from err
+
+
+def _report_configured(
+    agent: Agent,
+    selected: list[AgentModel],
+    path: Path,
+    profile: str | None,
+    provider_id: str | None,
+) -> None:
+    """Say what was written, how to start the agent, and what is left over."""
+    default = selected[0]
+    context = f" [dim]({fmt_int(default.context_window)} token context)[/]"
+    if agent == "claude":
+        # Claude Code has no model list: one model serves every tier.
+        console.print(f"Configured claude to use [bold]{default.id}[/]{context}")
+    elif agent == "codex":
+        console.print(f"Configured codex with {len(selected)} model(s)")
+    else:
+        console.print(
+            f"Configured {agent} with {len(selected)} model(s), "
+            f"such as [bold]{default.id}[/]{context}"
+        )
+    console.print(f"  Wrote {path}", soft_wrap=True, highlight=False)
+
+    match agent:
+        case "claude":
+            start = f"claude --settings {path}" if profile else "claude"
+        case "codex":
+            start = f"codex --profile {profile}" if profile else "codex"
+        case "opencode":
+            start = f"opencode -m {provider_id or OPENCODE_PROVIDER_KEY}/{default.id}"
+        case "pi":
+            start = f"pi --provider {provider_id or PROVIDER_KEY} --model {default.id}"
+    console.print(f"  Start it with [bold]{start}[/]", soft_wrap=True, highlight=False)
+
+    rerun = f"Run `alcf-ai agent configure {agent} --no-profile` to upgrade it."
+    if agent == "claude" and profile:
+        warn_if_legacy(Path.home() / ".claude" / "settings.json", rerun)
+    elif agent == "codex":
+        codex_home = path.parent
+        if profile:
+            warn_if_legacy(codex_home / "config.toml", rerun)
+        if stale := legacy_codex_profiles(codex_home):
+            err_console.print(
+                f"[yellow]{len(stale)} per-cluster Codex profile(s) from alcf-ai 0.x "
+                f"remain in {codex_home} (such as {stale[0].name}). They use "
+                "deprecated URLs and can be deleted.[/]"
+            )
 
 
 @cli.command()
@@ -357,28 +458,12 @@ def configure(
     except ConfigLoadError as err:
         err_console.print(f"[red]{err}[/]")
         raise typer.Exit(1) from err
+    except RuntimeError as err:  # codex must be installed to be configured
+        err_console.print(f"[red]Could not configure {agent}: {err}[/]")
+        raise typer.Exit(1) from err
     finally:
         _AUTO_APPROVE_OVERWRITES.reset(approval)
-    table = Table(title=f"Configured {agent}", title_justify="left")
-    table.add_column("Model", style="bold")
-    table.add_column("Context", justify="right")
-    table.add_column("API")
-    table.add_column("Tools")
-    table.add_column("Reasoning")
-    for m in selected:
-        table.add_row(
-            m.id,
-            fmt_int(m.context_window),
-            _api(agent, m),
-            "yes" if m.capabilities.tool_calling.supported else "—",
-            "yes" if m.capabilities.reasoning.supported else "—",
-        )
-    console.print(table)
-    console.print(f"Updated [bold]{path}[/]")
-    if profile_name is not None and agent in ("claude", "codex"):
-        console.print(
-            f"Load it with [bold]alcf-ai agent run {agent} --profile {profile_name}[/]"
-        )
+    _report_configured(agent, selected, path, profile_name, provider_id)
     if token_helper is None:
         console.print(
             "[yellow]Could not find a token helper (alcf-tokens or alcf-ai); "
@@ -387,6 +472,6 @@ def configure(
         )
     else:
         console.print(
-            "Configured the agent to refresh access tokens automatically; "
-            "run `alcf-tokens login` if the refresh token expires."
+            "[dim]Access tokens refresh automatically. If the agent reports an "
+            "authentication error, run `alcf-tokens login`.[/]"
         )

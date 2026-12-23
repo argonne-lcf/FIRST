@@ -18,5 +18,7 @@ def whoami(ctx: typer.Context, as_json: bool = JsonFlag) -> None:
     table.add_row("Username", user.username)
     table.add_row("Identity", user.id)
     table.add_row("Identity provider", user.idp_name)
-    table.add_row("Groups", "\n".join(user.user_group_uuids) or "—")
+    table.add_row(
+        "Groups", f"{len(user.user_group_uuids)} [dim](IDs are shown with --json)[/]"
+    )
     console.print(table)
