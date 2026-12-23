@@ -164,12 +164,13 @@ def test_models_that_cannot_start_are_unavailable(gateway: FakeGateway) -> None:
     ],
 )
 def test_agent_run_rejects_removed_cluster_before_agent(args: list[str]) -> None:
-    result = runner.invoke(cli, ["agent", "run", *args])
+    result = runner.invoke(cli, ["agent", "run", *args], color=True)
     assert result.exit_code == 2
-    assert "Invalid value for --default-cluster" in result.output
-    assert "removed in alcf-ai 1.0" in result.output
-    assert "--deployment" in result.output
-    assert "Missing argument" not in result.output
+    output = click.unstyle(result.output)
+    assert "Invalid value for --default-cluster" in output
+    assert "removed in alcf-ai 1.0" in output
+    assert "--deployment" in output
+    assert "Missing argument" not in output
 
 
 def test_removed_commands_name_their_replacement() -> None:
