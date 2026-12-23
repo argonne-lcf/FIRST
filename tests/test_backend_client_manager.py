@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from fastapi.responses import StreamingResponse
 from starlette.datastructures import Headers
+from starlette.types import Message
 
 from first_common.schema.endpoints.base import SESSION_HEADER, UPSTREAM_USER_ID_HEADER
 from first_common.schema.endpoints.generic import GenericEndpointPayload
@@ -324,6 +325,64 @@ async def test_disconnect_only_aborts_the_owned_tls_stream(
     settle = service.admission_controller.settle
     assert isinstance(settle, AsyncMock)
     settle.assert_awaited_once()
+
+
+@pytest.mark.parametrize("stage", ["headers", "first_chunk"])
+@pytest.mark.parametrize("disconnect", ["cancelled", "send_error"])
+async def test_disconnect_always_closes_and_settles_the_stream(
+    monkeypatch: pytest.MonkeyPatch, stage: str, disconnect: str
+) -> None:
+    """The caller goes away while the headers are being sent (the relay never
+    starts, so its own ``finally`` cannot run) or while a chunk is."""
+    model = _config("https://backend.example/v1").models[0]
+    deployment = model.deployments[0]
+    service = _service(monkeypatch)
+    client = await fake.serve_backend(fake.stream([b"data: {}\n\n"] * 2))
+    response = await service._handle_streaming(
+        client,
+        OpenAIChatCompletionsPayload(model="m", messages=[], stream=True),
+        "chat/completions",
+        model,
+        deployment,
+        deployment.backends[0],
+    )
+    sending = asyncio.Event()
+    fails_on = {
+        "headers": "http.response.start",
+        "first_chunk": "http.response.body",
+    }[stage]
+
+    async def send(message: Message) -> None:
+        if message["type"] == fails_on:
+            sending.set()
+            if disconnect == "send_error":
+                raise OSError("client went away")
+            await asyncio.Event().wait()  # blocked on a full socket
+
+    async def receive() -> Message:
+        if disconnect == "send_error":
+            await asyncio.Event().wait()
+        await sending.wait()
+        return {"type": "http.disconnect"}
+
+    # The ASGI version uvicorn reports: Starlette cancels the body on disconnect.
+    scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+    async with asyncio.timeout(5):
+        if disconnect == "send_error":
+            with pytest.raises(OSError):
+                await response(scope, receive, send)
+        else:
+            await response(scope, receive, send)
+
+    assert client.in_flight == 0
+    settle = service.admission_controller.settle
+    assert isinstance(settle, AsyncMock)
+    settle.assert_awaited_once()
+    assert settle.await_args is not None
+    assert settle.await_args.kwargs["actual_tokens"] == 0
+    emit = service._emit_inference_log
+    assert isinstance(emit, Mock)
+    emit.assert_called_once()
 
 
 async def test_segmentation_sends_caller_identity(
