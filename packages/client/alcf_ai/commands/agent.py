@@ -320,6 +320,7 @@ def configure(
             f"No models serving {' or '.join(sorted(endpoints))} to configure."
         )
 
+    replace_default = not _is_default_parameter(ctx, "models")
     token_helper = token_helper_command()
     api_key = get_access_token(INFERENCE_SERVICE)
     approval = _AUTO_APPROVE_OVERWRITES.set(yes)
@@ -332,6 +333,7 @@ def configure(
                 token_helper=token_helper,
                 profile=profile_name,
                 provider_id=provider_id,
+                replace_default=replace_default,
             )
         elif agent == "claude":
             path = configure_claude(
@@ -340,6 +342,7 @@ def configure(
                 selected,
                 token_helper=token_helper,
                 profile=profile_name,
+                replace_default=replace_default,
             )
         else:
             configurator = configure_opencode if agent == "opencode" else configure_pi
@@ -349,6 +352,7 @@ def configure(
                 selected,
                 token_helper=token_helper,
                 provider_id=provider_id,
+                replace_default=replace_default,
             )
     except ConfigLoadError as err:
         err_console.print(f"[red]{err}[/]")
