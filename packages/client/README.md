@@ -3,11 +3,11 @@
 Chat with, build on, and run agents against the open models hosted by the
 [ALCF Inference Service](https://docs.alcf.anl.gov/services/inference-endpoints/).
 You need an ALCF account or a supported institutional login, and
-[uv](https://docs.astral.sh/uv/getting-started/installation/) (or
-`pip install alcf-ai alcf-tokens`).
+[uv](https://docs.astral.sh/uv/getting-started/installation/) (or see
+[Installation](#installation) for pip and pipx).
 
 ```bash
-uvx alcf-tokens login                           # 1. log in with Globus
+uvx alcf-tokens login inference                 # 1. log in with Globus
 uvx alcf-ai models ls                           # 2. see which models are ready
 uvx alcf-ai chat "Why is pi irrational?"        # 3. chat
 uvx alcf-ai agent run claude -m nemochonk-flash # 4. start a coding agent (or opencode, codex, aider)
@@ -21,15 +21,57 @@ Add `-m MODEL` to `chat` or `agent run` to choose a model.
 next to an existing setup.
 
 **More:**
+[Installation](#installation) ·
+[Login and tokens](#login-and-tokens) ·
 [Models](#models) ·
 [Chat](#chat) ·
 [Coding agents](#coding-agents) ·
 [Limits and errors](#limits-and-errors) ·
+[Upgrading from 0.x](#upgrading-from-alcf-ai-0x) ·
 [Python SDK](#sdk-usage) ·
 [HTTP API](#calling-the-http-api-directly) ·
 [Data staging](#data-staging) ·
 [SAM3](#segment-images-with-sam3) ·
 [DINOv3](#segment-images-with-dinov3)
+
+## Installation
+
+`uvx` runs the latest release without installing it, once uv has fetched it;
+`uvx alcf-ai@latest` checks for a newer one. To install the commands instead,
+use any Python package manager with Python 3.11 or newer, and leave out `uvx`
+in the examples on this page:
+
+```bash
+uv tool install alcf-ai && uv tool install alcf-tokens
+pipx install alcf-ai alcf-tokens
+pip install alcf-ai alcf-tokens     # in an activated environment
+```
+
+`alcf-ai --version` prints the installed version. Every command has its own
+`--help`, such as `alcf-ai models ls --help`.
+
+## Login and tokens
+
+[`alcf-tokens`](https://pypi.org/project/alcf-tokens/) is the shared ALCF login
+tool. `alcf-ai`, the Python SDK, and the coding agents all use the login it
+saves, and refresh access tokens as needed.
+
+```bash
+uvx alcf-tokens login inference               # log in with Globus
+uvx alcf-tokens test-token inference          # check that the gateway accepts your login
+uvx alcf-ai whoami                            # the identity the gateway sees
+uvx alcf-tokens clear-tokens                  # remove the saved tokens
+
+token=$(uvx alcf-tokens get-token inference)  # for curl and other SDKs
+curl -H "Authorization: Bearer $token" \
+  https://inference-api.alcf.anl.gov/api/federated/v1/models | jq
+```
+
+`login inference` asks only for access to the inference service. Without a
+service name, `alcf-tokens login` covers every service in
+`alcf-tokens list-services`, such as Globus Compute and the IRI API. The same
+commands are available as `alcf-ai auth`. Moving data with Globus needs
+[one more permission](#data-staging).
 
 ## Models
 
@@ -40,6 +82,8 @@ uvx alcf-ai models ls                       # models, status, context window, fe
 uvx alcf-ai models ls --endpoint responses  # only models supporting an endpoint
 uvx alcf-ai models get openai/gpt-oss-120b  # your limits, capabilities, deployments
 uvx alcf-ai deployments ls                  # each copy of a model on each cluster
+uvx alcf-ai deployments ls -m openai/gpt-oss-120b            # only one model's copies
+uvx alcf-ai deployments get sophia/openai/gpt-oss-120b       # one copy, with replica counts
 uvx alcf-ai clusters ls                     # cluster health and maintenance notices
 uvx alcf-ai access-groups ls                # restricted models you can use
 ```
@@ -63,8 +107,8 @@ A pinned deployment has no failover.
 
 A model listed as `offline` usually starts when you send it a request. Until it
 is ready the gateway answers `503` with an estimate; `alcf-ai chat` shows the
-countdown and retries for you (`--no-wait` fails right away instead). To start a
-model ahead of time:
+countdown and retries for up to 30 minutes (`--timeout SECONDS` changes that, and
+`--no-wait` fails right away instead). To start a model ahead of time:
 
 ```bash
 uvx alcf-ai models warmup openai/gpt-oss-120b
@@ -83,9 +127,25 @@ cat notes.md | uvx alcf-ai chat -s "Fix the grammar"
 # --no-stream renders Markdown; --json prints the raw response:
 uvx alcf-ai chat -m google/gemma-4-31B-it --no-stream --temp 0.3 -n 200 "What is KL divergence?"
 
-# Embeddings:
+# Embeddings, printed as JSON in the OpenAI format:
 uvx alcf-ai embed -m google/embeddinggemma-300m "first text" "second text"
 ```
+
+| Option | Description |
+|---|---|
+| `-m`, `--model` | Model name or alias. |
+| `-d`, `--deployment` | Use one deployment. Its model is used if you leave out `-m`. |
+| `--api` | `chat`, `responses`, or `messages`. By default, the first of these the model supports. |
+| `-s`, `--system` | System prompt: an instruction to apply to the input. |
+| `-i`, `--input-file` | Read more input from a file. |
+| `-t`, `--temp` | Sampling temperature. |
+| `-n`, `--max-tokens` | Most tokens to generate, including reasoning. |
+| `--show-reasoning` | Print the model's reasoning when it is provided separately. |
+| `--no-stream` | Wait for the whole response, then render it as Markdown. |
+| `--json` | Print the raw response. Turns streaming off. |
+
+The message is made of the piped input, then the `--input-file` contents, then
+the prompt.
 
 Without `-m`, `chat` and the agent commands use `$ALCF_AI_MODEL` if it is set,
 then `nemochonk-flash`, then the first chat model available to you.
@@ -109,6 +169,8 @@ uvx alcf-ai agent configure opencode            # every compatible model
 uvx alcf-ai agent configure codex -m mistral-large-4 -m openai/gpt-oss-120b  # the first is the default
 ```
 
+Without `-m`, `agent configure` keeps the default model the agent already has.
+
 `agent configure` prints what it wrote and how to start the agent:
 
 | Agent | What is written | Start it with |
@@ -122,20 +184,6 @@ For Claude Code and Codex, `--profile NAME` writes a different profile and
 `--no-profile` changes the agent's normal settings instead. `agent run claude
 --profile NAME` (or `codex`) starts a saved profile. `--yes` skips the
 confirmation prompts.
-
-### Upgrading from alcf-ai 0.x
-
-Version 0.x set agents up with one provider per cluster, using URLs that are now
-deprecated. Run `agent configure` again for each agent you use:
-
-```bash
-uvx alcf-ai@latest agent configure opencode     # likewise codex, pi, claude
-```
-
-It replaces those providers with the federated one, moves your default model
-over, and leaves other providers and settings as they were. If a setting names a
-model that is not being configured, its provider is kept and named in a warning.
-Old per-cluster Codex profiles are listed for you to delete.
 
 ### Prompt caching
 
@@ -176,6 +224,32 @@ get-access-token`). If an agent reports an authentication error, run
 the current token is written into the configuration, and you must run the command
 again when it expires.
 
+## Upgrading from alcf-ai 0.x
+
+You no longer choose a cluster: version 1.0 uses the
+[federated endpoints](#federated-by-default).
+
+| 0.x | 1.0 |
+|---|---|
+| `alcf-ai ls-models CLUSTER`, `alcf-ai ls-endpoints` | `alcf-ai models ls` |
+| `alcf-ai ls-jobs CLUSTER` | `alcf-ai deployments ls` |
+| `alcf-ai chat --cluster CLUSTER` | `alcf-ai chat`, or add `-d` to choose one deployment |
+| `alcf-ai agent run --default-cluster CLUSTER` | `alcf-ai agent run`, or add `-d` to choose one deployment |
+| `client.clusters("CLUSTER").openai` | `client.openai` |
+
+**Coding agents.** Version 0.x set agents up with one provider per cluster,
+using URLs that are now deprecated. Run `agent configure` again for each agent
+you use:
+
+```bash
+uvx alcf-ai@latest agent configure opencode     # likewise codex, pi, claude
+```
+
+It replaces those providers with the federated one, moves your default model
+over, and leaves other providers and settings as they were. If a setting names a
+model that is not being configured, its provider is kept and named in a warning.
+Old per-cluster Codex profiles are listed for you to delete.
+
 ## Limits and errors
 
 ![Output of alcf-ai models get](https://raw.githubusercontent.com/argonne-lcf/FIRST/main/packages/client/docs/images/models-get.png)
@@ -202,12 +276,16 @@ client = InferenceClient()  # uses the cached Globus login
 for model in client.catalog.models():
     print(model.name, model.supported_endpoints, model.max_model_len)
 
-# Chat Completions / Responses / Anthropic Messages, unary or streaming:
+client.catalog.get_model("openai/gpt-oss-120b").limits
+client.catalog.pilot_deployments()  # also: static_deployments(), clusters(), access_groups()
+
+# Chat Completions / Responses / Anthropic Messages, streaming or unary:
+for event in client.inference.responses("openai/gpt-oss-120b", "Hello", stream=True):
+    print(event.json())
 body = client.inference.chat_completions(
     "openai/gpt-oss-120b", [{"role": "user", "content": "Hello there!"}]
 )
-for event in client.inference.responses("openai/gpt-oss-120b", "Hello", stream=True):
-    print(event.json())
+vectors = client.inference.embeddings("google/embeddinggemma-300m", ["first", "second"])
 
 # Pin a deployment instead of letting the gateway choose:
 client.deployment("sophia/openai/gpt-oss-120b").messages(
@@ -237,12 +315,23 @@ into a countdown.
 ### Official SDK clients
 
 ```python
+messages = [{"role": "user", "content": "Hello there!"}]
+
 oai = client.openai            # openai.OpenAI bound to /api/federated/v1, reusing your auth
-oai.chat.completions.create(model="openai/gpt-oss-120b", messages=[...])
+stream = oai.chat.completions.create(
+    model="openai/gpt-oss-120b", messages=messages, stream=True
+)
+for chunk in stream:
+    if chunk.choices:
+        print(chunk.choices[0].delta.content or "", end="", flush=True)
 
 anthropic = client.anthropic   # requires `pip install anthropic`
-anthropic.messages.create(model="openai/gpt-oss-120b", max_tokens=64, messages=[...])
+anthropic.messages.create(model="openai/gpt-oss-120b", max_tokens=256, messages=messages)
 ```
+
+`client.openai` refreshes your access token on every request. `client.anthropic`
+keeps the token it was created with, so read the property again in programs that
+run longer than a token lasts (48 hours).
 
 ### Timeouts
 
@@ -331,20 +420,6 @@ deprecated; move to the `/api` routes above. The
 [v1 appendix](https://github.com/argonne-lcf/FIRST/blob/main/docs/appendix-v1-migration.md)
 maps each old route to its replacement.
 
-### Log in from other tools
-
-[`alcf-tokens`](https://pypi.org/project/alcf-tokens/) is the shared ALCF login
-tool: one login covers several ALCF services.
-
-```bash
-uvx alcf-tokens test-token inference          # check that the gateway accepts your login
-uvx alcf-ai whoami                            # the identity the gateway sees
-
-token=$(uvx alcf-tokens get-token inference)  # for curl and other SDKs
-curl -H "Authorization: Bearer $token" \
-  https://inference-api.alcf.anl.gov/api/federated/v1/models | jq
-```
-
 ## Data staging
 
 Task models such as [SAM3](#segment-images-with-sam3) and
@@ -372,11 +447,11 @@ list every collection again whenever you add one:
 STAGING=96c7390b-a3e8-4dd4-a327-1af7d143283e   # the inference data-staging collection
 
 # HTTPS only:
-uvx alcf-tokens login --authorize-transfer $STAGING:https
+uvx alcf-tokens login inference --authorize-transfer $STAGING:https
 
 # Plus your own Globus collection (repeat --authorize-transfer for more):
-uvx alcf-tokens login --authorize-transfer $STAGING:https \
-                      --authorize-transfer $MY_COLLECTION
+uvx alcf-tokens login inference --authorize-transfer $STAGING:https \
+                                --authorize-transfer $MY_COLLECTION
 ```
 
 Append `:data_access` to collections that require it, which includes most
@@ -386,6 +461,10 @@ include it, so `--authorize-transfer home` authorizes your ALCF home directory.
 See the
 [alcf-tokens README](https://github.com/argonne-lcf/alcf-tokens#authorizing-collections)
 for details.
+
+Globus maps these transfers to your ALCF account, so an active ALCF account must
+be linked to your Globus identity. Globus asks you to link one, or to sign in
+again, when you approve the login.
 
 **2. Move data.** The `staging` commands work like `cp`, with paths relative to
 your staging area. They are handy for checking your setup, or for staging data
@@ -431,10 +510,16 @@ uv run https://raw.githubusercontent.com/argonne-lcf/FIRST/main/scripts/sam3_pre
   image groceries.jpg result.json labels.npy preview.png
 ```
 
+To segment an image that is already in your staging area, give its full path on
+the cluster: the path from `alcf-ai staging info`, followed by the image's path
+in your staging area. `submit-image` has no Globus options, so bring in an image
+from a collection with `staging upload` first.
+
 For high throughput, bundle images and prompts into WebDataset shards with
 [`sam3_create_webdataset.py`](https://github.com/argonne-lcf/FIRST/blob/main/scripts/sam3_create_webdataset.py),
 then submit each shard. Each results tar comes back next to its shard
-(`shard-00000.results.tar`):
+(`shard-00000.results.tar`). Use a new, empty `--output-dir`: the script does not
+remove shards or results from an earlier run.
 
 ```bash
 uv run https://raw.githubusercontent.com/argonne-lcf/FIRST/main/scripts/sam3_create_webdataset.py \
@@ -483,7 +568,7 @@ every image in it, and the results folder (semantic masks, plus optional
 overlays) comes back next to the input folder:
 
 ```bash
-uvx alcf-ai dinov3 submit /path/to/image-folder --save-overlay
+uvx alcf-ai dinov3 submit /path/to/image-folder --save-overlay  # --output-dir DIR to choose where
 
 # Large folders: move them with Globus instead of HTTPS.
 uvx alcf-ai dinov3 submit /path/to/image-folder --from-collection-id $MY_COLLECTION
@@ -523,6 +608,11 @@ staging.ls("inputs")
 stagein = staging.stage_in(Path("photo.jpg"), Path("photo.jpg"))
 result = client.sam3.submit_image(staging.remote_path(stagein), "Baguette")
 result.save_labelmap(Path("labels.npy"))
+
+# SAM3 on a WebDataset shard (the call returns when the shard is done):
+stagein = staging.stage_in(Path("shard-00000.tar"), Path("shard-00000.tar"))
+batch = client.sam3.submit_batch(staging.remote_path(stagein))
+staging.stage_out(Path(Path(batch.result_path).name), Path("shard-00000.results.tar"))
 
 # DINOv3 over pre-sharded subfolders on your Globus collection, run concurrently:
 MY_COLLECTION = "your Globus collection UUID"
