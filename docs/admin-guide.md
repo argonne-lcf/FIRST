@@ -102,6 +102,7 @@ The files in `deploy/`:
 | `nginx.prod.conf.example`, `host/nginx.conf` | The prod host's nginx site and global configuration |
 | `first.service.example` | systemd unit for the prod stack |
 | `prometheus.yml`, `prometheus-scrape.d/` | Scrape configuration |
+| `proxy-tier/` | Edge nginx VMs: Ansible playbooks for the exporters and log rotation, the access log metrics program, and the reviewed copy of the site file that CELS Ansible installs |
 | `log-shipping/` | Vector configuration and the prompt-shipper script |
 
 **The admin surface is never public.** The admin API (`/control/v1`, the full

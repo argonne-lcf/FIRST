@@ -1,0 +1,103 @@
+# mtail program: Prometheus metrics from the edge NGINX access log.
+# Installed by exporters.yml as /etc/mtail/access-log.mtail.
+#
+# Reads the `main_timed` log format of inference-alcf-sa.conf. Lines in any other
+# format only add to proxy_log_unparsed_lines_total: if that rises, the
+# log format and this file no longer match.
+#
+# Every label value comes from a fixed list below, never straight from the
+# client: a scanner must not be able to create time series. New public
+# hostnames and routes show up as "other" until they are added here.
+
+counter proxy_requests_total by vhost, method, path, status
+counter proxy_sent_bytes_total by vhost, path
+counter proxy_received_bytes_total by vhost, path
+
+# Successful (2xx) requests only, so that quick 401s and 429s do not hide slow
+# answers. stream="true" is a text/event-stream response.
+# First byte in to last byte out, so a stream lasts as long as its generation:
+histogram proxy_request_seconds by path, stream buckets 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 900
+# Connecting to the gateway host to the last byte of its response:
+histogram proxy_upstream_seconds by path, stream buckets 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 900
+# Connecting to the gateway host to its response headers:
+histogram proxy_upstream_header_seconds by path, stream buckets 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 900
+
+counter proxy_log_unparsed_lines_total
+
+hidden text vhost
+hidden text method
+hidden text path
+hidden text stream
+
+# NGINX escapes quotes inside a value, so "[^"]*" is always one whole field.
+/^[^"]*"(?P<request>[^"]*)" (?P<status>\d{3}) \d+ "[^"]*" "[^"]*" "[^"]*" / +
+/host="(?P<host>[^"]*)" bytes_in=(?P<bytes_in>\d+) bytes_out=(?P<bytes_out>\d+) / +
+/rt=(?P<rt>\d+\.\d+) uht="(?P<uht>[^"]*)" urt="(?P<urt>[^"]*)" type="(?P<type>[^"]*)"$/ {
+
+  vhost = "other"
+  $host =~ /^(?P<known_host>inference-api(-dev)?\.alcf\.anl\.gov)$/ {
+    vhost = $known_host
+  }
+
+  method = "other"
+  $request =~ /^(?P<known_method>GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) / {
+    method = $known_method
+  }
+
+  path = "other"
+  $request =~ /^\S+ \/api\/federated\/v1\// {
+    path = "/api/federated/v1/other"
+    $request =~ /^\S+ \/api\/federated\/v1\/(?P<fed>chat\/completions|completions|responses|messages|embeddings|models)\/?[? ]/ {
+      path = "/api/federated/v1/" + $fed
+    }
+  }
+  $request =~ /^\S+ \/api\/deployments\/[^\/? ]+\/v1\// {
+    path = "/api/deployments/:slug/v1/other"
+    $request =~ /^\S+ \/api\/deployments\/[^\/? ]+\/v1\/(?P<dep>chat\/completions|completions|responses|messages|embeddings|models)\/?[? ]/ {
+      path = "/api/deployments/:slug/v1/" + $dep
+    }
+  }
+  $request =~ /^\S+ (?P<api>\/api\/(whoami|health|data\/v1\/staging|catalog\/v1\/(access-groups|models|clusters|deployments\/pilot|deployments\/static)))[\/? ]/ {
+    path = $api
+  }
+  # V1 compatibility shim
+  $request =~ /^\S+ (?P<v1>\/resource_server\/(whoami|list-endpoints|data\/staging))\/?[? ]/ {
+    path = $v1
+  }
+  $request =~ /^\S+ \/resource_server\/[^\/? ]+\/(?P<v1_cluster>jobs|models)\/?[? ]/ {
+    path = "/resource_server/:cluster/" + $v1_cluster
+  }
+  $request =~ /^\S+ \/resource_server\/[^\/? ]+\/[^\/? ]+\/v1\// {
+    path = "/resource_server/:cluster/:framework/v1/other"
+    $request =~ /^\S+ \/resource_server\/[^\/? ]+\/[^\/? ]+\/v1\/(?P<v1_inf>chat\/completions|completions|responses|messages|embeddings)\/?[? ]/ {
+      path = "/resource_server/:cluster/:framework/v1/" + $v1_inf
+    }
+  }
+  $request =~ /^\S+ \/dashboard\// {
+    path = "/dashboard"
+  }
+  $request =~ /^\S+ \/[? ]/ {
+    path = "/"
+  }
+
+  proxy_requests_total[vhost][method][path][$status]++
+  proxy_sent_bytes_total[vhost][path] += $bytes_out
+  proxy_received_bytes_total[vhost][path] += $bytes_in
+
+  $status =~ /^2/ {
+    stream = "false"
+    $type =~ /^text\/event-stream/ {
+      stream = "true"
+    }
+    proxy_request_seconds[path][stream] = $rt
+    # "-" when NGINX answered by itself
+    $urt =~ /^(?P<upstream_s>\d+\.\d+)$/ {
+      proxy_upstream_seconds[path][stream] = $upstream_s
+    }
+    $uht =~ /^(?P<header_s>\d+\.\d+)$/ {
+      proxy_upstream_header_seconds[path][stream] = $header_s
+    }
+  }
+} else {
+  proxy_log_unparsed_lines_total++
+}

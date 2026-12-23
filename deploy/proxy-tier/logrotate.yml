@@ -1,0 +1,82 @@
+# Log rotation on the edge nginx tier (nginx-vmw-18/19/20). CELS Ansible does
+# not manage these two files.
+#
+# /var is 25 GB and also holds request bodies being buffered. Logs rotate daily,
+# or at the next hourly run once over 1 GB, and 30 rotated files are kept:
+# about 5 GB at worst per log. The central syslog servers keep the long history.
+#
+#   ansible-playbook -i inventory.ini logrotate.yml -K
+---
+- name: Log rotation on the edge nginx tier
+  hosts: proxy_tier
+  become: true
+  serial: 1
+  any_errors_fatal: true
+
+  tasks:
+    # dateformat: /etc/logrotate.conf sets dateext, which names files by day.
+    # A second rotation on the same day would find its name taken and be
+    # skipped, so maxsize would do nothing. The time makes each name unique.
+    - name: Rotate the nginx logs by day and by size
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/nginx
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (deploy/proxy-tier/logrotate.yml).
+          /var/log/nginx/*.log {
+              daily
+              maxsize 1G
+              rotate 30
+              dateext
+              dateformat -%Y%m%d-%H%M%S
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 0640 www-data adm
+              sharedscripts
+              postrotate
+                  [ ! -f /run/nginx.pid ] || kill -USR1 $(cat /run/nginx.pid)
+              endscript
+          }
+
+    - name: Create the logrotate timer override directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/logrotate.timer.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # maxsize is only checked when logrotate runs. The stock timer is daily,
+    # and may start up to an hour late (AccuracySec=1h).
+    - name: Run logrotate every hour
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/logrotate.timer.d/override.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (deploy/proxy-tier/logrotate.yml).
+          [Timer]
+          OnCalendar=
+          OnCalendar=hourly
+          AccuracySec=1m
+      register: timer
+
+    - name: Apply the timer change
+      ansible.builtin.systemd:
+        name: logrotate.timer
+        daemon_reload: true
+        enabled: true
+        state: "{{ 'restarted' if timer is changed else 'started' }}"
+
+    # Dry run: reads every rule on the host and changes nothing
+    - name: Check that logrotate accepts its configuration
+      ansible.builtin.command: logrotate --debug /etc/logrotate.conf
+      register: dry_run
+      changed_when: false
+      failed_when: dry_run.rc != 0 or 'error:' in dry_run.stderr
+      when: not ansible_check_mode

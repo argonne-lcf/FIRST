@@ -2,6 +2,11 @@
 #
 #   prometheus-node-exporter   :9100  OS metrics, plus systemd state of nginx/pacemaker/corosync/pcsd
 #   prometheus-nginx-exporter  :9113  nginx stub_status, read from a loopback-only server
+#   mtail                      :3903  requests by status, method, vhost and path, bytes and
+#                                     latency, from the nginx access log (access-log.mtail)
+#
+# mtail needs the `main_timed` log format of inference-alcf-sa.conf, which CELS Ansible
+# installs. Until then it runs, but only counts proxy_log_unparsed_lines_total.
 #
 #   ansible-playbook -i inventory.ini exporters.yml -K
 ---
@@ -14,6 +19,8 @@
   vars:
     node_exporter_port: 9100
     nginx_exporter_port: 9113
+    mtail_port: 3903
+    access_log: /var/log/nginx/access.log
     stub_status_listen: 127.0.0.1:8080
     stub_status_conf: /etc/nginx/conf.d/stub-status.conf
     systemd_units: (nginx|pacemaker|corosync|pcsd).service
@@ -32,6 +39,12 @@
         state: restarted
       ignore_errors: "{{ check_only }}"
 
+    - name: Restart mtail
+      ansible.builtin.systemd:
+        name: mtail
+        state: restarted
+      ignore_errors: "{{ check_only }}"
+
   tasks:
     # dbus is a Recommends of node-exporter that the systemd collector needs
     - name: Install the exporters
@@ -39,6 +52,7 @@
         name:
           - prometheus-node-exporter
           - prometheus-nginx-exporter
+          - mtail
           - dbus
         install_recommends: false
         update_cache: true
@@ -117,6 +131,31 @@
           ARGS="--web.listen-address=:{{ nginx_exporter_port }} --nginx.scrape-uri=http://{{ stub_status_listen }}/stub_status"
       notify: Restart nginx exporter
 
+    # The package's service runs as user mtail, in group adm (which can read the
+    # nginx logs), and loads every program in /etc/mtail.
+    - name: Configure mtail
+      ansible.builtin.copy:
+        dest: /etc/default/mtail
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (deploy/proxy-tier/exporters.yml).
+          LOGS={{ access_log }}
+          PORT={{ mtail_port }}
+          EXTRA_ARGS="--emit_prog_label=false --http_debugging_endpoint=false --http_info_endpoint=false"
+      notify: Restart mtail
+
+    - name: Install the access log program
+      ansible.builtin.copy:
+        src: access-log.mtail
+        dest: /etc/mtail/access-log.mtail
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart mtail
+      ignore_errors: "{{ check_only }}"
+
     - name: Enable the exporters on boot and start them
       ansible.builtin.systemd:
         name: "{{ item }}"
@@ -125,6 +164,7 @@
       loop:
         - prometheus-node-exporter
         - prometheus-nginx-exporter
+        - mtail
       ignore_errors: "{{ check_only }}"
 
     - name: Apply flag changes now
@@ -164,4 +204,21 @@
         that: node_metrics.content is search('(?m)^node_systemd_unit_state\{name="nginx\.service",state="active"[^}]*\} 1$')
         fail_msg: "node_systemd_unit_state for nginx.service is missing: check the systemd collector and dbus"
         quiet: true
+      when: not check_only
+
+    # mtail keeps running when a program does not compile, so check for a metric
+    # that only access-log.mtail exports
+    - name: Check mtail loaded the access log program
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ mtail_port }}/metrics"
+        return_content: true
+      register: mtail_metrics
+      until: mtail_metrics.content | default('') is search('(?m)^proxy_log_unparsed_lines_total ')
+      retries: 10
+      delay: 2
+      when: not check_only
+
+    - name: Check mtail can read the access log
+      ansible.builtin.command: runuser -u mtail -- test -r {{ access_log }}
+      changed_when: false
       when: not check_only

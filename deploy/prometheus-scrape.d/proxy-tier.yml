@@ -1,5 +1,5 @@
 scrape_configs:
-  # Edge nginx tier (deploy/proxy-tier/exporters.yml installs both exporters).
+  # Edge nginx tier (deploy/proxy-tier/exporters.yml installs the exporters).
   # Each VM is scraped on its own address, never the floating IP, so every
   # series stays tied to one host and a stopped exporter shows up=0.
   - job_name: proxy-node
@@ -50,6 +50,34 @@ scrape_configs:
       - targets: ["140.221.33.43:9113"]
         labels:
           exporter_type: nginx
+          node: nginx-vmw-20
+          node_class: proxy
+          instance: nginx-vmw-20
+
+  # Requests by status, method, vhost and path, bytes and latency, from the
+  # nginx access log (deploy/proxy-tier/access-log.mtail).
+  - job_name: proxy-access-log
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    honor_labels: false
+    follow_redirects: false
+    sample_limit: 20000
+    static_configs:
+      - targets: ["140.221.33.41:3903"]
+        labels:
+          exporter_type: access_log
+          node: nginx-vmw-18
+          node_class: proxy
+          instance: nginx-vmw-18
+      - targets: ["140.221.33.42:3903"]
+        labels:
+          exporter_type: access_log
+          node: nginx-vmw-19
+          node_class: proxy
+          instance: nginx-vmw-19
+      - targets: ["140.221.33.43:3903"]
+        labels:
+          exporter_type: access_log
           node: nginx-vmw-20
           node_class: proxy
           instance: nginx-vmw-20
