@@ -7,17 +7,18 @@ You need an ALCF account or a supported institutional login, and
 `pip install alcf-ai alcf-tokens`).
 
 ```bash
-uvx alcf-tokens login                          # 1. log in with Globus
-uvx alcf-ai models ls                          # 2. see which models are ready
-uvx alcf-ai chat "Why is pi irrational?"       # 3. chat
-uvx alcf-ai agent run claude                   # 4. start a coding agent (or opencode, codex, aider)
+uvx alcf-tokens login                           # 1. log in with Globus
+uvx alcf-ai models ls                           # 2. see which models are ready
+uvx alcf-ai chat "Why is pi irrational?"        # 3. chat
+uvx alcf-ai agent run claude -m nemochonk-flash # 4. start a coding agent (or opencode, codex, aider)
 ```
 
 ![Claude Code running on an ALCF-hosted model, started with alcf-ai agent run claude](https://raw.githubusercontent.com/argonne-lcf/FIRST/main/packages/client/docs/images/agent.png)
 
+Add `-m MODEL` to `chat` or `agent run` to choose a model.
+
 `agent run` leaves the agent's own settings files alone, so it is safe to try
-next to an existing setup. Add `-m MODEL` to `chat` or `agent run` to choose a
-model.
+next to an existing setup.
 
 **More:**
 [Models](#models) ·
