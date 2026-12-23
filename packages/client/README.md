@@ -426,27 +426,30 @@ curl -sLO https://raw.githubusercontent.com/masalim2/sam3-service/refs/heads/mai
 uvx alcf-ai sam3 submit-image groceries.jpg "Baguette" \
   -o result.json --save-labelmap labels.npy
 
-# Render masks + boxes to a PNG (numpy/matplotlib live in the script, not the SDK):
-uv run scripts/sam3_preview.py image groceries.jpg result.json labels.npy preview.png
+# Render masks + boxes to a PNG. uv fetches the script and its dependencies:
+uv run https://raw.githubusercontent.com/argonne-lcf/FIRST/main/scripts/sam3_preview.py \
+  image groceries.jpg result.json labels.npy preview.png
 ```
 
 For high throughput, bundle images and prompts into WebDataset shards with
-`scripts/sam3_create_webdataset.py`, then submit each shard. Each results tar
-comes back next to its shard (`shard-00004.results.tar`):
+[`sam3_create_webdataset.py`](https://github.com/argonne-lcf/FIRST/blob/main/scripts/sam3_create_webdataset.py),
+then submit each shard. Each results tar comes back next to its shard
+(`shard-00000.results.tar`):
 
 ```bash
-uv run scripts/sam3_create_webdataset.py /path/to/tiff-stack .tiff \
+uv run https://raw.githubusercontent.com/argonne-lcf/FIRST/main/scripts/sam3_create_webdataset.py \
+    /path/to/tiff-stack .tiff \
     "Phloem Fibers" "Hydrated Xylem vessels" "Air-based Pith cells" \
     --output-dir test-wds --shard-size 100 --num-workers 4
 
 # These are SYNAPS-I images, so use the SYNAPS-I fine-tune (see below).
+# Each shard occupies one GPU. -P 16 keeps 16 in flight, the per-user limit for SAM3.
 # Add --from-collection-id $MY_COLLECTION to move the shards with Globus instead.
-for f in test-wds/*.tar; do
-  uvx alcf-ai sam3 submit-batch $f --model sam3-synaps-i >> batch-inference.log 2>&1 &
-done
-wait
+printf '%s\n' test-wds/shard-?????.tar | xargs -P 16 -I{} \
+  uvx alcf-ai sam3 submit-batch {} --model sam3-synaps-i >> batch-inference.log 2>&1
 
-uv run scripts/sam3_preview.py batch test-wds/shard-00004.tar test-wds/shard-00004.results.tar
+uv run https://raw.githubusercontent.com/argonne-lcf/FIRST/main/scripts/sam3_preview.py \
+  batch test-wds/shard-00000.tar test-wds/shard-00000.results.tar
 ```
 
 ### Fine-tuned SAM3
