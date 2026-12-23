@@ -2,12 +2,14 @@ import json
 import logging
 import time
 import uuid
-from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, NoReturn, cast
+from collections.abc import AsyncGenerator
+from typing import Annotated, Any, Awaitable, Callable, NoReturn, cast
 
 import anyio
 from fastapi import Depends, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.datastructures import Headers
+from starlette.types import Receive, Scope, Send
 
 from first_common.errors import (
     BadGateway,
@@ -136,6 +138,37 @@ def _session_id(headers: Headers) -> str | None:
         if value := headers.get(name, "").strip():
             return value
     return None
+
+
+class _RelayResponse(StreamingResponse):
+    """A stream that always runs ``finish``, even if its body never starts.
+
+    Starlette does not close the body iterator, and closing (or collecting) a
+    generator that never started skips its ``finally``.  So if the caller goes
+    away before the first chunk is read, the body cannot clean up after itself.
+    """
+
+    def __init__(
+        self,
+        body: AsyncGenerator[bytes, None],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        media_type: str,
+        headers: dict[str, str],
+    ) -> None:
+        super().__init__(body, media_type=media_type, headers=headers)
+        self._body = body
+        self._finish = finish
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self._body.aclose()
+                finally:
+                    await self._finish()
 
 
 class InferenceService:
@@ -608,12 +641,82 @@ class InferenceService:
                     response.status, error_body.decode(errors="replace"), model.name
                 )
 
-        async def _relay() -> AsyncIterator[bytes]:
-            content = bytearray()
-            # Set when the backend breaks the stream after the 200 (too late to
-            # fail over).  A client disconnect closes this generator instead.
-            broken: str | None = None
-            ended = False
+        content = bytearray()
+        # Set when the backend breaks the stream after the 200 (too late to
+        # fail over).  A client disconnect closes the relay instead.
+        broken: str | None = None
+        ended = False
+        finished = False
+
+        async def _finish() -> None:
+            """Close the upstream response, settle and log; only acts once."""
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            close_stream(response, abandoned=not ended and broken is None)
+            with anyio.CancelScope(shield=True):
+                # Whatever arrived, however the stream ended (completed,
+                # broken by the backend, or closed by a client disconnect,
+                # possibly before the relay read anything).
+                usage = TokenUsage()
+                if parser:
+                    t_scan = time.perf_counter()
+                    usage = parser.parse_stream(
+                        *usage_events(content, first=parser.needs_first)
+                    )
+                    if (
+                        usage.total_tokens is None
+                        and len(content) >= NO_USAGE_LOG_BYTES
+                    ):
+                        scan_ms = 1e3 * (time.perf_counter() - t_scan)
+                        ending = (
+                            "completed"
+                            if ended
+                            else f"broken: {broken}"
+                            if broken
+                            else "client disconnected"
+                        )
+                        # A backend that sent a long stream without usage
+                        # is an error; a client that hung up early (e.g.
+                        # Stop in a chat UI) only cut the stream short.
+                        logger.log(
+                            logging.ERROR if ended or broken else logging.WARNING,
+                            f"No token usage in a {len(content) / 2**20:.1f} "
+                            f"MB {endpoint} stream from backend "
+                            f"{backend.id} for model {model.name} "
+                            f"({ending}); the usage scan took {scan_ms:.1f} ms.",
+                        )
+                if broken:
+                    await self.admission_controller.record_error(
+                        backend.id, deployment.router_params
+                    )
+                    # Unknown usage keeps the estimate charged: the
+                    # backend did generate tokens before it failed.
+                    actual = usage.total_tokens or None
+                else:
+                    actual = usage.total_tokens or 0
+                # A truncated completion would skew the EWMAs.
+                await self._settle(
+                    model,
+                    backend.id,
+                    actual,
+                    learn_from=None if broken else usage,
+                )
+                self._emit_inference_log(
+                    endpoint,
+                    model,
+                    deployment,
+                    backend,
+                    outcome="upstream_error" if broken else "success",
+                    usage=usage,
+                    latency_sec=time.perf_counter() - t0,
+                    raw_body=content,  # not copied
+                    error=broken,
+                )
+
+        async def _relay() -> AsyncGenerator[bytes, None]:
+            nonlocal content, broken, ended
             try:
                 # Whatever each socket read returned: one or more SSE events.
                 async for chunk in response.content.iter_any():
@@ -628,68 +731,11 @@ class InferenceService:
                 )
                 raise  # abort the client's stream rather than end it cleanly
             finally:
-                close_stream(response, abandoned=not ended and broken is None)
-                with anyio.CancelScope(shield=True):
-                    # Whatever arrived, however the stream ended (completed,
-                    # broken by the backend, or closed by a client disconnect).
-                    usage = TokenUsage()
-                    if parser:
-                        t_scan = time.perf_counter()
-                        usage = parser.parse_stream(
-                            *usage_events(content, first=parser.needs_first)
-                        )
-                        if (
-                            usage.total_tokens is None
-                            and len(content) >= NO_USAGE_LOG_BYTES
-                        ):
-                            scan_ms = 1e3 * (time.perf_counter() - t_scan)
-                            ending = (
-                                "completed"
-                                if ended
-                                else f"broken: {broken}"
-                                if broken
-                                else "client disconnected"
-                            )
-                            # A backend that sent a long stream without usage
-                            # is an error; a client that hung up early (e.g.
-                            # Stop in a chat UI) only cut the stream short.
-                            logger.log(
-                                logging.ERROR if ended or broken else logging.WARNING,
-                                f"No token usage in a {len(content) / 2**20:.1f} "
-                                f"MB {endpoint} stream from backend "
-                                f"{backend.id} for model {model.name} "
-                                f"({ending}); the usage scan took {scan_ms:.1f} ms.",
-                            )
-                    if broken:
-                        await self.admission_controller.record_error(
-                            backend.id, deployment.router_params
-                        )
-                        # Unknown usage keeps the estimate charged: the
-                        # backend did generate tokens before it failed.
-                        actual = usage.total_tokens or None
-                    else:
-                        actual = usage.total_tokens or 0
-                    # A truncated completion would skew the EWMAs.
-                    await self._settle(
-                        model,
-                        backend.id,
-                        actual,
-                        learn_from=None if broken else usage,
-                    )
-                    self._emit_inference_log(
-                        endpoint,
-                        model,
-                        deployment,
-                        backend,
-                        outcome="upstream_error" if broken else "success",
-                        usage=usage,
-                        latency_sec=time.perf_counter() - t0,
-                        raw_body=content,  # not copied
-                        error=broken,
-                    )
+                await _finish()
 
-        return StreamingResponse(
+        return _RelayResponse(
             _relay(),
+            _finish,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
