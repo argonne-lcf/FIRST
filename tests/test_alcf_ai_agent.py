@@ -448,6 +448,131 @@ def test_configure_codex_new_versions_drop_chat_only_models(
     assert not (home / ".codex" / "alcf-google-gemma-4-31B-it.config.toml").exists()
 
 
+_CODEX_TOOL_COMPATIBILITY = {
+    "web_search": (("web_search",), "disabled"),
+    "multi_agent": (("features", "multi_agent"), False),
+    "goals": (("features", "goals"), False),
+    "request_user_input": (
+        ("tools", "experimental_request_user_input", "enabled"),
+        False,
+    ),
+}
+_CODEX_ALL_TOOL_COMPATIBILITY = set(_CODEX_TOOL_COMPATIBILITY)
+
+
+def _assert_codex_tool_compatibility(config: Any, expected: set[str]) -> None:
+    for name, (keys, expected_value) in _CODEX_TOOL_COMPATIBILITY.items():
+        value = config
+        for key in keys:
+            if key not in value:
+                break
+            value = value[key]
+        else:
+            assert name in expected
+            assert value == expected_value
+            continue
+        assert name not in expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.91.0", set()),
+        ("0.92.0", {"web_search"}),
+        ("0.132.0", {"web_search"}),
+        ("0.133.0", {"web_search", "multi_agent"}),
+        ("0.175.0", {"web_search", "multi_agent"}),
+        ("0.176.0", _CODEX_ALL_TOOL_COMPATIBILITY),
+    ],
+)
+def test_configure_codex_tool_compatibility_version_matrix(
+    home: Path, models: list[AgentModel], version: str, expected: set[str]
+) -> None:
+    path = configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version=version,
+        fetch_catalog=_fake_catalog,
+        profile=None,
+    )
+
+    _assert_codex_tool_compatibility(tomlkit.parse(path.read_text()), expected)
+    model_profile = tomlkit.parse(
+        (home / ".codex" / "alcf-openai-gpt-oss-120b.config.toml").read_text()
+    )
+    _assert_codex_tool_compatibility(model_profile, expected)
+
+
+@pytest.mark.parametrize("profile", ["alcf", None, "custom"])
+def test_configure_codex_179_disables_incompatible_tools_idempotently(
+    home: Path, models: list[AgentModel], profile: str | None
+) -> None:
+    filename = "config.toml" if profile is None else f"{profile}.config.toml"
+    path = home / ".codex" / filename
+    path.parent.mkdir()
+    path.write_text(
+        'model = "custom/keep"\n'
+        'model_provider = "custom-provider"\n'
+        'approval_policy = "on-request"\n'
+        "[features]\n"
+        "apps = true\n"
+        "[tools]\n"
+        "view_image = false\n"
+    )
+
+    for _ in range(2):
+        configure_codex(
+            BASE_URL,
+            "tok",
+            models,
+            version="0.179.0",
+            fetch_catalog=_fake_catalog,
+            profile=profile,
+        )
+
+    config = tomlkit.parse(path.read_text())
+    _assert_codex_tool_compatibility(config, _CODEX_ALL_TOOL_COMPATIBILITY)
+    assert config["model"] == "custom/keep"
+    assert config["model_provider"] == "custom-provider"
+    assert config["approval_policy"] == "on-request"
+    assert config["features"]["apps"] is True
+    assert config["tools"]["view_image"] is False
+    serialized = path.read_text()
+    assert serialized.count("[features]") == 1
+    assert serialized.count("multi_agent = false") == 1
+    assert serialized.count("goals = false") == 1
+    assert serialized.count("[tools.experimental_request_user_input]") == 1
+    assert serialized.count("enabled = false") == 1
+
+    model_profiles = list(path.parent.glob("alcf-*.config.toml"))
+    assert [p.name for p in model_profiles] == ["alcf-openai-gpt-oss-120b.config.toml"]
+    for model_profile_path in model_profiles:
+        model_profile = tomlkit.parse(model_profile_path.read_text())
+        _assert_codex_tool_compatibility(model_profile, _CODEX_ALL_TOOL_COMPATIBILITY)
+        assert model_profile["model"] == "openai/gpt-oss-120b"
+        assert model_profile["model_provider"] == "alcf-inference-service"
+
+
+def test_configure_codex_179_keeps_compatibility_when_catalog_fails(
+    home: Path, models: list[AgentModel]
+) -> None:
+    def fail_catalog(_version: str) -> tuple[dict[str, Any], str]:
+        raise httpx.HTTPError("catalog unavailable")
+
+    path = configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version="0.179.0",
+        fetch_catalog=fail_catalog,
+    )
+
+    _assert_codex_tool_compatibility(
+        tomlkit.parse(path.read_text()), _CODEX_ALL_TOOL_COMPATIBILITY
+    )
+
+
 def test_configure_claude(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALCF_SESSION_ID", "legacy-must-not-be-used")
     summaries = [ModelPublic.model_validate(m) for m in CATALOG_MODELS]
@@ -1009,6 +1134,54 @@ def test_codex_launch_uses_safe_authentication(
     assert "new-token" not in joined_args
     assert env["ALCF_API_KEY"] == "new-token"
     assert config_path.read_text() == original
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.91.0", set()),
+        ("0.92.0", {"web_search"}),
+        ("0.132.0", {"web_search"}),
+        ("0.133.0", {"web_search", "multi_agent"}),
+        ("0.175.0", {"web_search", "multi_agent"}),
+        ("0.176.0", _CODEX_ALL_TOOL_COMPATIBILITY),
+        ("0.179.0", _CODEX_ALL_TOOL_COMPATIBILITY),
+    ],
+)
+def test_codex_launch_tool_compatibility_version_matrix(
+    home: Path, models: list[AgentModel], version: str, expected: set[str]
+) -> None:
+    model = next(m for m in models if m.id == "openai/gpt-oss-120b")
+
+    env, args = codex_launch(BASE_URL, "tok", model, version=version)
+
+    assert env["ALCF_API_KEY"] == "tok"
+    assert args[:2] == ["--model", "openai/gpt-oss-120b"]
+    overrides = dict(value.split("=", 1) for value in args[3::2])
+    assert overrides["model_provider"] == '"alcf-inference-service"'
+    assert (
+        overrides["model_providers.alcf-inference-service.base_url"]
+        == '"http://gateway.test/api/federated/v1"'
+    )
+    assert overrides["model_providers.alcf-inference-service.wire_api"] == '"responses"'
+    assert (
+        overrides["model_providers.alcf-inference-service.env_key"] == '"ALCF_API_KEY"'
+    )
+    assert overrides["model_context_window"] == "65536"
+    compatibility = {
+        "web_search": ("web_search", '"disabled"'),
+        "multi_agent": ("features.multi_agent", "false"),
+        "goals": ("features.goals", "false"),
+        "request_user_input": (
+            "tools.experimental_request_user_input.enabled",
+            "false",
+        ),
+    }
+    for name, (key, value) in compatibility.items():
+        if name in expected:
+            assert overrides[key] == value
+        else:
+            assert key not in overrides
 
 
 def test_agent_run_codex_custom_provider_id(

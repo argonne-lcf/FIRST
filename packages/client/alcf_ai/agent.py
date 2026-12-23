@@ -79,6 +79,18 @@ _CODEX_AUTH_COMMAND_VERSION = (0, 118, 0)
 
 _CODEX_EXTERNAL_PROFILE_VERSION = (0, 134, 0)
 
+# Disable additional tools only in releases that emit incompatible defaults.
+_CODEX_TOOL_COMPAT_SETTINGS = (
+    ((0, 92, 0), ("web_search",), "disabled"),
+    ((0, 133, 0), ("features", "multi_agent"), False),
+    ((0, 176, 0), ("features", "goals"), False),
+    (
+        (0, 176, 0),
+        ("tools", "experimental_request_user_input", "enabled"),
+        False,
+    ),
+)
+
 
 # --- Capability metadata ------------------------------------------------------------
 
@@ -746,6 +758,21 @@ def require_codex_profile_version(version: str) -> None:
         )
 
 
+def _set_codex_tool_compatibility(config: Any, version: str) -> None:
+    version_tuple = _version_tuple(version)
+    for minimum_version, keys, value in _CODEX_TOOL_COMPAT_SETTINGS:
+        if version_tuple < minimum_version:
+            continue
+        table = config
+        for key in keys[:-1]:
+            child = table.get(key)
+            if child is None:
+                child = tomlkit.table()
+            table[key] = child
+            table = child
+        table[keys[-1]] = value
+
+
 def configure_codex(
     base_url: str,
     api_key: str,
@@ -872,8 +899,10 @@ def configure_codex(
                 provider: copy.deepcopy(providers[provider])
             }
             model_profile["model_catalog_json"] = str(catalog_path)
+            _set_codex_tool_compatibility(model_profile, version)
             _write_toml(codex_home / f"alcf-{slug}.config.toml", model_profile)
 
+    _set_codex_tool_compatibility(config, version)
     default_provider = str(config.get("model_provider", ""))
     default_model = str(config.get("model", ""))
     if default_catalog_path := catalog_paths.get((default_provider, default_model)):
@@ -932,6 +961,12 @@ def codex_launch(
         overrides[f"{provider_path}.env_key"] = _toml_string("ALCF_API_KEY")
     if model.context_window:
         overrides["model_context_window"] = str(model.context_window)
+    version_tuple = _version_tuple(version)
+    for minimum_version, keys, value in _CODEX_TOOL_COMPAT_SETTINGS:
+        if version_tuple >= minimum_version:
+            overrides[".".join(keys)] = (
+                _toml_string(value) if isinstance(value, str) else str(value).lower()
+            )
 
     args = ["--model", model.id]
     for key, value in overrides.items():
