@@ -1,10 +1,10 @@
 # alcf-ai
 
-Chat with, build on, and run coding agents against the open models hosted by the
+Chat with, build on, and run agents against the open models hosted by the
 [ALCF Inference Service](https://docs.alcf.anl.gov/services/inference-endpoints/).
 You need an ALCF account or a supported institutional login, and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) (or
-`pip install alcf-ai alcf-tokens`, then drop the `uvx`).
+`pip install alcf-ai alcf-tokens`).
 
 ```bash
 uvx alcf-tokens login                          # 1. log in with Globus

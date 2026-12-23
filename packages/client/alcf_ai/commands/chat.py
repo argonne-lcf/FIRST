@@ -223,7 +223,7 @@ def chat(
         typer.Option(
             "--model",
             "-m",
-            help="Model name or alias (default: $ALCF_AI_MODEL or mistral-large-4).",
+            help="Model name or alias (default: $ALCF_AI_MODEL or nemochonk-flash).",
         ),
     ] = None,
     api: Annotated[
