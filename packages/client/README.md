@@ -1,110 +1,351 @@
-# ALCF AI Inference Service SDK
+# alcf-ai
 
-`alcf-ai` is the Python SDK and command line tool for the ALCF Inference
-Gateway.  It authenticates with Globus, discovers the models you can use, and
-sends requests to the gateway's OpenAI-compatible and Anthropic-compatible
-endpoints.
+Chat with, build on, and run agents against the open models hosted by the
+[ALCF Inference Service](https://docs.alcf.anl.gov/services/inference-endpoints/).
+You need an ALCF account or a supported institutional login, and
+[uv](https://docs.astral.sh/uv/getting-started/installation/) (or
+`pip install alcf-ai alcf-tokens`).
 
 ```bash
-# Log in with Globus
-uvx alcf-tokens login
-
-# See what you can use:
-uvx alcf-ai models ls
-
-# Chat (streams by default):
-uvx alcf-ai chat -m openai/gpt-oss-120b "How do I know Pi is irrational? Be concise."
+uvx alcf-tokens login                           # 1. log in with Globus
+uvx alcf-ai models ls                           # 2. see which models are ready
+uvx alcf-ai chat "Why is pi irrational?"        # 3. chat
+uvx alcf-ai agent run claude -m nemochonk-flash # 4. start a coding agent (or opencode, codex, aider)
 ```
 
-**Contents:**
-[Command line usage](#command-line-usage) ·
-[Data staging](#data-staging) ·
+![Claude Code running on an ALCF-hosted model, started with alcf-ai agent run claude](https://raw.githubusercontent.com/argonne-lcf/FIRST/main/packages/client/docs/images/agent.png)
+
+Add `-m MODEL` to `chat` or `agent run` to choose a model.
+
+`agent run` leaves the agent's own settings files alone, so it is safe to try
+next to an existing setup.
+
+**More:**
+[Models](#models) ·
+[Chat](#chat) ·
 [Coding agents](#coding-agents) ·
-[SDK usage](#sdk-usage) ·
-[Calling the HTTP API directly](#calling-the-http-api-directly) ·
-[Using an alternate service URL](#using-an-alternate-service-url)
+[Limits and errors](#limits-and-errors) ·
+[Python SDK](#sdk-usage) ·
+[HTTP API](#calling-the-http-api-directly) ·
+[Data staging](#data-staging) ·
+[SAM3](#segment-images-with-sam3) ·
+[DINOv3](#segment-images-with-dinov3)
 
-## Command line usage
+## Models
 
-### Auth
-
-Logging in is handled by [`alcf-tokens`](https://pypi.org/project/alcf-tokens/),
-the shared ALCF CLI: one interactive login issues tokens for several ALCF services, and
-`alcf-ai` reads the tokens it cached.
+![Output of alcf-ai models ls](https://raw.githubusercontent.com/argonne-lcf/FIRST/main/packages/client/docs/images/models-ls.png)
 
 ```bash
-uvx alcf-tokens login                  # interactive Globus login (cached refresh token)
-uvx alcf-tokens test-token inference   # check the gateway accepts your token
-token=$(uvx alcf-tokens get-token inference)   # for curl / other SDKs
-
-uvx alcf-ai whoami                     # the identity the gateway sees
+uvx alcf-ai models ls                       # models, status, context window, features
+uvx alcf-ai models ls --endpoint responses  # only models supporting an endpoint
+uvx alcf-ai models get openai/gpt-oss-120b  # your limits, capabilities, deployments
+uvx alcf-ai deployments ls                  # each copy of a model on each cluster
+uvx alcf-ai clusters ls                     # cluster health and maintenance notices
+uvx alcf-ai access-groups ls                # restricted models you can use
 ```
 
-Running SAM3 or DINOv3 needs one more login option, covered in
-[Data staging](#data-staging).
+Every listing command accepts `--json` for the raw catalog records.
 
-Use the token with any OpenAI-compatible tool:
+### Federated by default
+
+Name a model and the gateway picks a deployment of it, balancing load and
+failing over between clusters. To use one particular deployment instead, take
+its name from `models get` or `deployments ls` and pass `-d`:
 
 ```bash
+uvx alcf-ai chat -d sophia/openai/gpt-oss-120b "Hello!"
+uvx alcf-ai agent run opencode -d sophia/openai/gpt-oss-120b
+```
+
+A pinned deployment has no failover.
+
+### Cold starts
+
+A model listed as `offline` usually starts when you send it a request. Until it
+is ready the gateway answers `503` with an estimate; `alcf-ai chat` shows the
+countdown and retries for you (`--no-wait` fails right away instead). To start a
+model ahead of time:
+
+```bash
+uvx alcf-ai models warmup openai/gpt-oss-120b
+```
+
+## Chat
+
+```bash
+# Pick a model, and an API: Chat Completions (default), Responses, or Anthropic Messages
+uvx alcf-ai chat -m openai/gpt-oss-120b --api responses "Summarize the plot of Dune."
+uvx alcf-ai chat -m openai/gpt-oss-120b --show-reasoning "Why is the sky blue?"
+
+# Pipe in a file and give an instruction:
+cat notes.md | uvx alcf-ai chat -s "Fix the grammar"
+
+# --no-stream renders Markdown; --json prints the raw response:
+uvx alcf-ai chat -m google/gemma-4-31B-it --no-stream --temp 0.3 -n 200 "What is KL divergence?"
+
+# Embeddings:
+uvx alcf-ai embed -m google/embeddinggemma-300m "first text" "second text"
+```
+
+Without `-m`, `chat` and the agent commands use `$ALCF_AI_MODEL` if it is set,
+then `nemochonk-flash`, then the first chat model available to you.
+
+## Coding agents
+
+There are two ways to connect an agent. Both use the federated endpoints and
+refresh your access token automatically.
+
+| | `agent run` | `agent configure` |
+|---|---|---|
+| Use it to | Try a model, or switch models per session | Start the agent with its own command from now on |
+| Changes the agent's settings files | No | Yes, after asking and making a backup |
+| Agents | `claude`, `opencode`, `codex`, `aider` | `claude`, `opencode`, `codex`, `pi` |
+
+```bash
+uvx alcf-ai agent run opencode -m openai/gpt-oss-120b
+uvx alcf-ai agent run claude -- --continue      # arguments after -- go to the agent
+
+uvx alcf-ai agent configure opencode            # every compatible model
+uvx alcf-ai agent configure codex -m mistral-large-4 -m openai/gpt-oss-120b  # the first is the default
+```
+
+`agent configure` prints what it wrote and how to start the agent:
+
+| Agent | What is written | Start it with |
+|---|---|---|
+| Claude Code | `~/.claude/profiles/alcf.json` | `claude --settings ~/.claude/profiles/alcf.json` |
+| Codex (0.134 or newer) | `~/.codex/alcf.config.toml` | `codex --profile alcf` |
+| OpenCode | A provider in your OpenCode config | `opencode -m alcf-inference-service-federated/MODEL` |
+| pi | A provider in `~/.pi/agent/models.json` | `pi --provider alcf-inference-service --model MODEL` |
+
+For Claude Code and Codex, `--profile NAME` writes a different profile and
+`--no-profile` changes the agent's normal settings instead. `agent run claude
+--profile NAME` (or `codex`) starts a saved profile. `--yes` skips the
+confirmation prompts.
+
+### Upgrading from alcf-ai 0.x
+
+Version 0.x set agents up with one provider per cluster, using URLs that are now
+deprecated. Run `agent configure` again for each agent you use:
+
+```bash
+uvx alcf-ai@latest agent configure opencode     # likewise codex, pi, claude
+```
+
+It replaces those providers with the federated one, moves your default model
+over, and leaves other providers and settings as they were. If a setting names a
+model that is not being configured, its provider is kept and named in a warning.
+Old per-cluster Codex profiles are listed for you to delete.
+
+### Prompt caching
+
+Agents send a session ID with each request, and the gateway uses it to prefer
+the backend that already holds your conversation in its prompt cache. This needs
+no setup in Claude Code, Codex, or OpenCode. In pi, version 0.80.7 or newer is
+recommended: older versions are configured for Chat Completions, the only API
+where they send a usable session ID. For your own code, see
+[Sessions](#calling-the-http-api-directly).
+
+### Custom provider IDs
+
+Use `--provider-id` to set an exact provider ID for OpenCode, pi, and Codex. The
+option works with `agent configure` for all three harnesses and with `agent run`
+for OpenCode and Codex. Existing IDs remain unchanged when the option is omitted.
+
+```bash
+uvx alcf-ai agent configure opencode --provider-id alcf-federated
+uvx alcf-ai agent configure pi --provider-id alcf-federated
+uvx alcf-ai agent configure codex --provider-id alcf-federated
+uvx alcf-ai agent run opencode --provider-id alcf-federated
+uvx alcf-ai agent run codex --provider-id alcf-federated
+```
+
+OpenCode configures its token-refresh plugin to match the exact custom ID.
+Codex uses `<provider-id>-chat` for chat-only models because each provider has a
+fixed wire API. For a native Codex profile, set the ID with `agent configure
+codex` rather than combining it with `agent run codex --profile`.
+
+Provider IDs must be non-empty and cannot contain whitespace or `/`. Claude and
+Aider do not generate named provider IDs and do not accept this option.
+
+### Tokens
+
+Agents get tokens by running `alcf-tokens get-token inference` (or `alcf-ai auth
+get-access-token`). If an agent reports an authentication error, run
+`alcf-tokens login`. If neither command could be found during `agent configure`,
+the current token is written into the configuration, and you must run the command
+again when it expires.
+
+## Limits and errors
+
+![Output of alcf-ai models get](https://raw.githubusercontent.com/argonne-lcf/FIRST/main/packages/client/docs/images/models-get.png)
+
+- **429: you reached one of your limits.** `alcf-ai models get MODEL` shows them.
+  Wait for the time in `Retry-After`, or send fewer requests at once.
+- **503: no capacity right now.** The model is starting, busy, or cannot start.
+  With a `Retry-After`, retry after it. Without one, choose another model.
+
+The full list is under [status codes](#calling-the-http-api-directly).
+
+## SDK usage
+
+```bash
+uv run --with alcf-ai python
+```
+
+```python
+from alcf_ai import InferenceClient
+
+client = InferenceClient()  # uses the cached Globus login
+
+# Catalog:
+for model in client.catalog.models():
+    print(model.name, model.supported_endpoints, model.max_model_len)
+
+# Chat Completions / Responses / Anthropic Messages, unary or streaming:
+body = client.inference.chat_completions(
+    "openai/gpt-oss-120b", [{"role": "user", "content": "Hello there!"}]
+)
+for event in client.inference.responses("openai/gpt-oss-120b", "Hello", stream=True):
+    print(event.json())
+
+# Pin a deployment instead of letting the gateway choose:
+client.deployment("sophia/openai/gpt-oss-120b").messages(
+    "openai/gpt-oss-120b", [{"role": "user", "content": "Hi"}], max_tokens=64
+)
+
+# Direct non-LLM request (backend-specific fields pass through):
+result = client.inference.post(
+    "promptable-segmentation",
+    {
+        "model": "sam3",
+        "inference_type": "single-image",
+        "data_uri": "...",
+        "single_image_prompt": "Baguette",
+    },
+)
+
+# Wait through a cold start, reporting the ETA:
+client.inference.warmup("openai/gpt-oss-120b", on_status=lambda s: print(s.eta_remaining_sec))
+```
+
+Errors are raised as the same typed exceptions the gateway uses
+(`first_common.errors`): a cold-start `ServiceUnavailable` carries
+`info["startup_eta_sec"]`, and `alcf_ai.StartupStatus.from_error(exc)` turns it
+into a countdown.
+
+### Official SDK clients
+
+```python
+oai = client.openai            # openai.OpenAI bound to /api/federated/v1, reusing your auth
+oai.chat.completions.create(model="openai/gpt-oss-120b", messages=[...])
+
+anthropic = client.anthropic   # requires `pip install anthropic`
+anthropic.messages.create(model="openai/gpt-oss-120b", max_tokens=64, messages=[...])
+```
+
+### Timeouts
+
+The client allows 900 seconds of inactivity per response read, which covers a
+long silent prefill on a large prompt. It is not a limit on the whole request:
+a stream that keeps producing tokens may run as long as it needs. Connecting
+and sending time out after 10 seconds. To change these, pass an `httpx`
+timeout:
+
+```python
+from httpx import Timeout
+client = InferenceClient(timeout=Timeout(10.0, read=900.0))
+```
+
+The CLI's `chat --timeout` is different: it controls how long to wait through a
+**cold start**. If you call the gateway through another SDK or proxy, give it a
+similarly long read timeout.
+
+## Calling the HTTP API directly
+
+Any HTTP client or official SDK works with the gateway. Authenticate with a
+bearer token from `alcf-tokens get-token inference`. Tokens expire, so fetch a
+fresh one rather than storing it.
+
+| Base URL | Use |
+|---|---|
+| `https://inference-api.alcf.anl.gov/api/federated/v1` | Inference. The gateway chooses among every deployment of the model you name. |
+| `https://inference-api.alcf.anl.gov/api/deployments/{deployment}/v1` | Inference pinned to one deployment. Write the deployment name with `/` replaced by `~`, for example `sophia~openai~gpt-oss-120b`. |
+| `https://inference-api.alcf.anl.gov/api/catalog/v1` | The catalog: `models`, `deployments/pilot`, `deployments/static`, `clusters`, `access-groups` |
+
+Point an official SDK at an inference URL. The OpenAI SDK takes the URL as
+shown. The Anthropic SDK adds `/v1/messages` itself, so leave off the final
+`/v1`:
+
+```python
+from openai import OpenAI
+oai = OpenAI(base_url="https://inference-api.alcf.anl.gov/api/federated/v1", api_key=token)
+
+from anthropic import Anthropic
+claude = Anthropic(base_url="https://inference-api.alcf.anl.gov/api/federated", auth_token=token)
+```
+
+The inference endpoints are `chat/completions`, `responses`, `messages`,
+`embeddings`, and `models`, plus task endpoints such as
+`promptable-segmentation` for task models. Which ones a model supports is shown
+by `alcf-ai models get`. Requests and responses are passed to and from the
+model server unchanged, so each API behaves as its official documentation
+describes.
+
+**Stream long responses.** Set `"stream": true` on federated requests. Tokens
+arrive as they are generated, so a long answer does not sit on a silent
+connection until a client or proxy times out.
+
+**Sessions.** Send `X-ALCF-Session-ID` with the same value on related requests,
+such as the turns of one agent session. On models configured for it, the
+gateway then prefers to send them to the same backend, which can reuse its
+prompt cache. The headers that Claude Code (`X-Claude-Code-Session-Id`), Codex
+(`session-id`, `thread-id`), OpenCode (`x-session-affinity`,
+`x-opencode-session`), pi (`x-session-id`), and Open WebUI
+(`X-OpenWebUI-Chat-Id`) send work too.
+
+**Status codes:**
+
+| Status | Meaning | What to do |
+|---|---|---|
+| 401 / 403 | Missing or expired token, or no access to this model | Refresh your login; check `alcf-ai access-groups ls` |
+| 404 | No such model or deployment | Check `alcf-ai models ls` |
+| 410 | The model, or this deployment of it, was retired | `error.info` may name a replacement model and base URL |
+| 413 | The request body is over 20 MB | Send large inputs through [data staging](#data-staging) instead of inline |
+| 429 + `Retry-After` | You exceeded your rate or concurrency limit for this model | Wait `Retry-After` seconds. Limits are per user and per model (`alcf-ai models get`). |
+| 429 "from your IP address" | Too many requests per second from one address | Slow down; this limit is site-wide, not per model |
+| 503 + `Retry-After` | The model is starting (cold start) or fully busy | Retry after the delay. During a cold start `error.info.startup_eta_sec` estimates when it will be ready. |
+| 503 with a maintenance message | The cluster, or the whole service, is down for maintenance | `alcf-ai clusters ls` shows each cluster's notice. Federated requests still reach the model on other clusters. |
+| 503, no `Retry-After` | Nothing serves the model and none can start now (`startup_blocked`; reasons in `error.info`) | Retrying soon will not help; try another model or ask the administrators |
+| 502 / 504 | The model failed, or timed out, on every attempt | Retry later; report it if it persists |
+| 500 | A gateway error | Report it, quoting `error.error_id` from the response body |
+
+The official OpenAI and Anthropic SDKs follow short `Retry-After` delays on their
+own, but give up on a cold start, so run `alcf-ai models warmup` first. Model
+servers' own 4xx errors (for example, a prompt longer than the context window)
+are returned unchanged.
+
+**Legacy v1 routes.** For clients written against FIRST v1, the gateway still
+serves the old `/resource_server/{cluster}/{framework}/v1/...` routes. They are
+deprecated; move to the `/api` routes above. The
+[v1 appendix](https://github.com/argonne-lcf/FIRST/blob/main/docs/appendix-v1-migration.md)
+maps each old route to its replacement.
+
+### Log in from other tools
+
+[`alcf-tokens`](https://pypi.org/project/alcf-tokens/) is the shared ALCF login
+tool: one login covers several ALCF services.
+
+```bash
+uvx alcf-tokens test-token inference          # check that the gateway accepts your login
+uvx alcf-ai whoami                            # the identity the gateway sees
+
+token=$(uvx alcf-tokens get-token inference)  # for curl and other SDKs
 curl -H "Authorization: Bearer $token" \
   https://inference-api.alcf.anl.gov/api/federated/v1/models | jq
 ```
 
-### Discovering models
-
-```bash
-uvx alcf-ai models ls                      # endpoints, context window, live state
-uvx alcf-ai models ls --endpoint responses # only models supporting an endpoint
-uvx alcf-ai models get openai/gpt-oss-120b # limits, capabilities, deployments
-uvx alcf-ai deployments ls                 # every deployment with its state
-uvx alcf-ai deployments get sophia/openai/gpt-oss-120b   # replicas of a pilot deployment
-uvx alcf-ai clusters ls
-uvx alcf-ai access-groups ls
-```
-
-Every listing command accepts `--json` to print the raw catalog records.
-
-### Cold starts
-
-Models that run in HPC jobs start on demand.  A request to a model with no
-running replica gets a `503` that carries a startup ETA; `alcf-ai` shows the
-countdown and retries automatically (`--no-wait` to fail fast instead).
-
-To trigger a start and wait for it explicitly:
-
-```bash
-uvx alcf-ai models warmup openai/gpt-oss-120b
-# ⠋ openai/gpt-oss-120b is starting · ready in ~137s
-# openai/gpt-oss-120b is ready (waited 141s)
-```
-
-### Chat with an LLM
-
-```bash
-uvx alcf-ai chat --help
-
-# Chat Completions (default), Responses, or Anthropic Messages:
-uvx alcf-ai chat -m openai/gpt-oss-120b --api responses "Summarize the plot of Dune."
-uvx alcf-ai chat -m openai/gpt-oss-120b --api messages --show-reasoning "Why is the sky blue?"
-
-# Non-streaming renders Markdown; --json prints the raw response:
-uvx alcf-ai chat -m google/gemma-4-31B-it --no-stream --temp 0.3 -n 200 "What is KL divergence?"
-
-# Pipe a file in, apply an instruction, pin a deployment:
-cat notes.md | uvx alcf-ai chat -s "Fix the grammar" -d sophia/openai/gpt-oss-120b
-
-# Embeddings:
-uvx alcf-ai embed -m my/embedding-model "first text" "second text"
-```
-
-Without `--model`, `ALCF_AI_MODEL` is used when set; otherwise the shared
-`mistral-large-4` default on Tara is selected through federation. If that
-built-in model is unavailable, the first chat-capable catalog model is used.
-Explicit `--model` takes precedence over both. Without `--api`, the first
-dialect the model supports is used (Chat Completions, then Responses, then
-Messages).
-
-### Data staging
+## Data staging
 
 Task models such as [SAM3](#segment-images-with-sam3) and
 [DINOv3](#segment-images-with-dinov3) run on ALCF clusters and read only from
@@ -173,7 +414,7 @@ The `sam3` and `dinov3` commands take the same options. Input comes in from
 `--to-collection-id`, which defaults to the input's collection, and otherwise
 download over HTTPS beside the input.
 
-### Segment images with SAM3
+## Segment images with SAM3
 
 Segment a single image by text prompt with [Meta SAM3](https://github.com/facebookresearch/sam3).
 The image is uploaded for you, and the result comes back in the response.
@@ -208,7 +449,7 @@ wait
 uv run scripts/sam3_preview.py batch test-wds/shard-00004.tar test-wds/shard-00004.results.tar
 ```
 
-#### Fine-tuned SAM3
+### Fine-tuned SAM3
 
 Each set of SAM3 weights is its own catalog model with the same API, so you
 choose a fine-tune by choosing its model:
@@ -231,7 +472,7 @@ client.sam3.submit_image(path, "Phloem Fibers", model="sam3-synaps-i")
 `uvx alcf-ai models ls --endpoint promptable-segmentation` lists the SAM3
 models you can use.
 
-### Segment images with DINOv3
+## Segment images with DINOv3
 
 [DINOv3](https://github.com/facebookresearch/dinov3) segments a **whole folder
 of images at once**. The folder is staged in, the GPU dataloader batches over
@@ -254,135 +495,7 @@ own catalog model and selected with `--model` (as with
 [`sam3-synaps-i`](#fine-tuned-sam3)). DINOv3's `--checkpoint` picks one of the
 checkpoints its server was launched with, by name (never a path).
 
-### Coding agents
-
-Register the gateway as a model provider in opencode, pi, Codex, Claude Code,
-or Aider. Model entries carry the context window and capabilities published by
-the catalog; the first `-m` model is the agent's default:
-
-```bash
-uvx alcf-ai agent configure opencode
-uvx alcf-ai agent configure codex -m openai/gpt-oss-120b
-uvx alcf-ai agent configure pi
-uvx alcf-ai agent configure claude -m openai/gpt-oss-120b
-```
-
-The coding-agent default is `mistral-large-4` on Tara, selected through the
-federated catalog. `$ALCF_AI_MODEL` overrides that shared default and an
-explicit `--model` takes precedence. Configuration without `--model` still
-includes every compatible model, with the shared default first.
-
-Codex and Claude Code create a reusable profile named `alcf` by default.
-Codex profiles live at `$CODEX_HOME/alcf.config.toml` (usually
-`~/.codex/alcf.config.toml`) and need Codex 0.134 or newer. Claude profiles
-live at `~/.claude/profiles/alcf.json`. Use `--profile NAME` to choose another
-name, or `--no-profile` to update the normal base settings instead. Existing
-configuration changes prompt for approval and are backed up first; pass
-`--yes` to approve all overwrites non-interactively.
-
-Launch an agent without editing its configuration files by passing environment
-and command-line overrides directly:
-
-```bash
-uvx alcf-ai agent run opencode -m openai/gpt-oss-120b
-uvx alcf-ai agent run aider -m openai/gpt-oss-120b
-uvx alcf-ai agent run codex --profile alcf
-uvx alcf-ai agent run claude --profile alcf
-```
-
-Use `--profile` only with Codex or Claude Code, and do not combine it with
-`--default-model`; repeat `agent configure --model ... --profile ...` to change
-a profile's model. Arguments after `--` are forwarded to the agent, for example
-`agent run aider -m openai/gpt-oss-120b -- --yes-always`.
-
-#### Custom provider IDs
-
-Use `--provider-id` to set an exact provider ID for OpenCode, pi, and Codex. The
-option works with `agent configure` for all three harnesses and with `agent run`
-for OpenCode and Codex. Existing IDs remain unchanged when the option is omitted.
-
-```bash
-uvx alcf-ai agent configure opencode --provider-id alcf-federated
-uvx alcf-ai agent configure pi --provider-id alcf-federated
-uvx alcf-ai agent configure codex --provider-id alcf-federated
-uvx alcf-ai agent run opencode --provider-id alcf-federated
-uvx alcf-ai agent run codex --provider-id alcf-federated
-```
-
-OpenCode configures its token-refresh plugin to match the exact custom ID.
-Codex uses `<provider-id>-chat` for chat-only models because each provider has a
-fixed wire API. For a native Codex profile, set the ID with `agent configure
-codex` rather than combining it with `agent run codex --profile`.
-
-Provider IDs must be non-empty and cannot contain whitespace or `/`. Claude and
-Aider do not generate named provider IDs and do not accept this option.
-
-Agents refresh their access token by running `alcf-tokens get-token inference`
-(or `alcf-ai auth get-access-token`); run `alcf-tokens login` when the refresh
-token expires. If neither command can be found, the current token is embedded
-instead and you must re-run `agent configure` when it expires.
-
-Claude Code, Codex, OpenCode, and pi supply their native session-affinity
-headers when available, letting backends reuse prompt caches across related
-requests. The gateway recognizes `X-Claude-Code-Session-Id`, `session-id`,
-`thread-id`, `X-Session-Id`, `x-session-affinity`, and
-`x-opencode-session`. Open WebUI can supply `X-OpenWebUI-Chat-Id` on its
-supported upstream connections when user information forwarding is enabled.
-
-### Installing the latest client version
-
-```bash
-uvx alcf-ai@latest version
-```
-
-## SDK usage
-
-```bash
-uv run --with alcf-ai python
-```
-
-```python
-from alcf_ai import InferenceClient
-
-client = InferenceClient()  # uses the cached Globus login
-
-# Catalog:
-for model in client.catalog.models():
-    print(model.name, model.supported_endpoints, model.max_model_len)
-
-# Chat Completions / Responses / Anthropic Messages, unary or streaming:
-body = client.inference.chat_completions(
-    "openai/gpt-oss-120b", [{"role": "user", "content": "Hello there!"}]
-)
-for event in client.inference.responses("openai/gpt-oss-120b", "Hello", stream=True):
-    print(event.json())
-
-# Pin a deployment instead of letting the gateway choose:
-client.deployment("sophia/openai/gpt-oss-120b").messages(
-    "openai/gpt-oss-120b", [{"role": "user", "content": "Hi"}], max_tokens=64
-)
-
-# Direct non-LLM request (backend-specific fields pass through):
-result = client.inference.post(
-    "promptable-segmentation",
-    {
-        "model": "sam3",
-        "inference_type": "single-image",
-        "data_uri": "...",
-        "single_image_prompt": "Baguette",
-    },
-)
-
-# Wait through a cold start, reporting the ETA:
-client.inference.warmup("openai/gpt-oss-120b", on_status=lambda s: print(s.eta_remaining_sec))
-```
-
-Errors are raised as the same typed exceptions the gateway uses
-(`first_common.errors`): a cold-start `ServiceUnavailable` carries
-`info["startup_eta_sec"]`, and `alcf_ai.StartupStatus.from_error(exc)` turns it
-into a countdown.
-
-### Data staging and task models
+## Staging and task models in Python
 
 `client.staging` moves data the same two ways as the CLI: name a collection to
 use Globus Transfer, or leave it out to use HTTPS from this machine. Paths in
@@ -433,95 +546,6 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 
 If Globus briefly can't reach the staging collection, the gateway answers 503
 and `alcf-ai` retries for you.
-
-### Official SDK clients
-
-```python
-oai = client.openai            # openai.OpenAI bound to /api/federated/v1, reusing your auth
-oai.chat.completions.create(model="openai/gpt-oss-120b", messages=[...])
-
-anthropic = client.anthropic   # requires `pip install anthropic`
-anthropic.messages.create(model="openai/gpt-oss-120b", max_tokens=64, messages=[...])
-```
-
-### Timeouts
-
-The client allows 900 seconds of inactivity per response read, which covers a
-long silent prefill on a large prompt. It is not a limit on the whole request:
-a stream that keeps producing tokens may run as long as it needs. Connecting
-and sending time out after 10 seconds. To change these, pass an `httpx`
-timeout:
-
-```python
-from httpx import Timeout
-client = InferenceClient(timeout=Timeout(10.0, read=900.0))
-```
-
-The CLI's `chat --timeout` is different: it controls how long to wait through a
-**cold start**. If you call the gateway through another SDK or proxy, give it a
-similarly long read timeout.
-
-## Calling the HTTP API directly
-
-Any HTTP client or official SDK works with the gateway. Authenticate with a
-bearer token from `alcf-tokens get-token inference`. Tokens expire, so fetch a
-fresh one rather than storing it.
-
-| Base URL | Use |
-|---|---|
-| `https://inference-api.alcf.anl.gov/api/federated/v1` | Inference. The gateway chooses among every deployment of the model you name. |
-| `https://inference-api.alcf.anl.gov/api/deployments/{deployment}/v1` | Inference pinned to one deployment. Write the deployment name with `/` replaced by `~`, for example `sophia~openai~gpt-oss-120b`. |
-| `https://inference-api.alcf.anl.gov/api/catalog/v1` | The catalog: `models`, `deployments/pilot`, `deployments/static`, `clusters`, `access-groups` |
-
-Point an official SDK at an inference URL. The OpenAI SDK takes the URL as
-shown. The Anthropic SDK adds `/v1/messages` itself, so leave off the final
-`/v1`:
-
-```python
-from openai import OpenAI
-oai = OpenAI(base_url="https://inference-api.alcf.anl.gov/api/federated/v1", api_key=token)
-
-from anthropic import Anthropic
-claude = Anthropic(base_url="https://inference-api.alcf.anl.gov/api/federated", auth_token=token)
-```
-
-The inference endpoints are `chat/completions`, `responses`, `messages`,
-`embeddings`, and `models`, plus task endpoints such as
-`promptable-segmentation` for task models. Which ones a model supports is shown
-by `alcf-ai models get`. Requests and responses are passed to and from the
-model server unchanged, so each API behaves as its official documentation
-describes.
-
-**Sessions.** Send `X-ALCF-Session-ID` with the same value on related requests,
-such as the turns of one agent session. On models configured for it, the
-gateway then prefers to send them to the same backend, which can reuse its
-prompt cache.
-
-**Status codes:**
-
-| Status | Meaning | What to do |
-|---|---|---|
-| 401 / 403 | Missing or expired token, or no access to this model | Refresh your login; check `alcf-ai access-groups ls` |
-| 404 | No such model or deployment | Check `alcf-ai models ls` |
-| 410 | The model, or this deployment of it, was retired | `error.info` may name a replacement model and base URL |
-| 413 | The request body is over 20 MB | Send large inputs through [data staging](#data-staging) instead of inline |
-| 429 + `Retry-After` | You exceeded your rate or concurrency limit for this model | Wait `Retry-After` seconds. Limits are per user and per model (`alcf-ai models get`). |
-| 429 "from your IP address" | Too many requests per second from one address | Slow down; this limit is site-wide, not per model |
-| 503 + `Retry-After` | The model is starting (cold start) or fully busy | Retry after the delay. During a cold start `error.info.startup_eta_sec` estimates when it will be ready. |
-| 503 with a maintenance message | The cluster, or the whole service, is down for maintenance | `alcf-ai clusters ls` shows each cluster's notice. Federated requests still reach the model on other clusters. |
-| 503, no `Retry-After` | Nothing serves the model and none can start now (`startup_blocked`; reasons in `error.info`) | Retrying soon will not help; try another model or ask the administrators |
-| 502 / 504 | The model failed, or timed out, on every attempt | Retry later; report it if it persists |
-| 500 | A gateway error | Report it, quoting `error.error_id` from the response body |
-
-Stock OpenAI and Anthropic SDKs honor `Retry-After` on their own. Model
-servers' own 4xx errors (for example, a prompt longer than the context window)
-are returned unchanged.
-
-**Legacy v1 routes.** For clients written against FIRST v1, the gateway still
-serves the old `/resource_server/{cluster}/{framework}/v1/...` routes. They are
-deprecated; move to the `/api` routes above. The
-[v1 appendix](https://github.com/argonne-lcf/FIRST/blob/main/docs/appendix-v1-migration.md)
-maps each old route to its replacement.
 
 ## Using an alternate service URL
 

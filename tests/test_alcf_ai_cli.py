@@ -54,7 +54,7 @@ def _add_default_model(gateway: FakeGateway) -> None:
         json=[
             *CATALOG_MODELS,
             catalog_model(
-                "mistral-large-4",
+                "nemochonk-flash",
                 ["chat/completions", "responses", "messages"],
                 uid=4,
             ),
@@ -64,12 +64,18 @@ def _add_default_model(gateway: FakeGateway) -> None:
 
 def test_models_ls_table_and_json() -> None:
     out = run("models", "ls")
-    assert "openai/gpt-oss-120b" in out
-    assert "gpt-oss-120b" in out  # alias shown under the name
-    assert "chat, responses, messages" in out
-    assert "65,536" in out
-    assert "ready" in out and "offline" in out
-    assert "1/1" in out
+    chat, other = out.split("Embedding and task models")
+    gpt, gemma = (
+        next(line.split() for line in chat.splitlines() if name in line)
+        for name in ("gpt-oss-120b", "gemma")
+    )
+    # One line per model: status, context, features, APIs, clusters.
+    assert gpt[:3] == ["openai/gpt-oss-120b", "ready", "64K"]
+    assert "tools, reasoning" in " ".join(gpt) and gpt[-1] == "sophia"
+    # APIs are listed only because gemma does not serve all three.
+    assert "APIs" in chat and gemma[-2:] == ["chat", "metis"]
+    assert "facebook/sam3" in other and "offline" in other and "process" in other
+    assert "most start on demand" in out
 
     data = json.loads(run("models", "ls", "--json"))
     assert [m["name"] for m in data] == [
@@ -80,22 +86,115 @@ def test_models_ls_table_and_json() -> None:
 
     out = run("models", "ls", "--endpoint", "/responses")
     assert "gpt-oss-120b" in out and "gemma" not in out
+    assert "APIs" not in out  # every listed model serves all three
+    assert "No models match" in run("models", "ls", "-e", "bogus")
 
 
 def test_models_get_shows_capabilities_and_deployments() -> None:
     out = run("models", "get", "gpt-oss-120b")
     assert "GPT-OSS 120B" in out
-    assert "tool_calling" in out
+    assert "low, medium, high (default: medium)" in out
+    assert "chat/completions, responses, messages" in out
     assert "sophia/openai/gpt-oss-120b" in out
-    assert "healthy" in out
+    assert "ready" in out
     assert "Your limits" in out and "5,000 tokens/min" in out
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        (
+            {"tpm": 0, "rpm": 0, "max_user_concurrency": 16},
+            "16 concurrent requests · no request or token rate limit",
+        ),
+        (
+            {"tpm": 5000, "rpm": 0, "max_user_concurrency": 16},
+            "16 concurrent requests · 5,000 tokens/min · no request rate limit",
+        ),
+        (
+            {"tpm": 0, "rpm": 60, "max_user_concurrency": 16},
+            "16 concurrent requests · 60 requests/min · no token rate limit",
+        ),
+    ],
+)
+def test_models_get_describes_zero_rates(
+    gateway: FakeGateway, limits: dict[str, int], expected: str
+) -> None:
+    model = {**CATALOG_MODELS[0], "limits": limits}
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(200, json=[model])
+    gateway.routes["GET /api/catalog/v1/models/openai/gpt-oss-120b"] = httpx.Response(
+        200, json=model
+    )
+    out = run("models", "get", "openai/gpt-oss-120b")
+    assert expected in out
+
+
+def test_models_get_shows_placeholder_for_no_endpoints(gateway: FakeGateway) -> None:
+    model = {**CATALOG_MODELS[0], "supported_endpoints": []}
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(200, json=[model])
+    gateway.routes["GET /api/catalog/v1/models/openai/gpt-oss-120b"] = httpx.Response(
+        200, json=model
+    )
+    out = run("models", "get", "openai/gpt-oss-120b")
+    endpoints = next(line for line in out.splitlines() if "Endpoints" in line)
+    assert endpoints.split() == ["Endpoints", "—"]
+
+
+def test_models_that_cannot_start_are_unavailable(gateway: FakeGateway) -> None:
+    name = "openai/gpt-oss-120b"
+    halted = catalog_model(
+        name,
+        ["chat/completions"],
+        pilot_deployments=[pilot_deployment(f"tara/{name}", name, state="halted")],
+    )
+    empty = catalog_model("no/deployments", ["chat/completions"])
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(
+        200, json=[halted, empty]
+    )
+    out = run("models", "ls")
+    assert out.count("unavailable") == 3  # both rows and the legend
+    assert "offline" not in out
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--default-cluster", "tara", "claude"],
+        ["--default-cluster=tara", "claude"],
+    ],
+)
+def test_agent_run_rejects_removed_cluster_before_agent(args: list[str]) -> None:
+    result = runner.invoke(cli, ["agent", "run", *args], color=True)
+    assert result.exit_code == 2
+    output = click.unstyle(result.output)
+    assert "Invalid value for --default-cluster" in output
+    assert "removed in alcf-ai 1.0" in output
+    assert "--deployment" in output
+    assert "Missing argument" not in output
+
+
+def test_removed_commands_name_their_replacement() -> None:
+    result = runner.invoke(cli, ["ls-models", "tara"])
+    assert result.exit_code == 2 and "alcf-ai models ls" in result.output
+
+
+def test_version_flag() -> None:
+    assert run("--version") == run("version")
+
+
+def test_warmup_of_a_task_model_explains_itself() -> None:
+    result = runner.invoke(cli, ["models", "warmup", "facebook/sam3"])
+    assert result.exit_code == 2 and "no generic warmup" in result.output
 
 
 def test_deployments_ls_and_get(gateway: FakeGateway) -> None:
     out = run("deployments", "ls")
     assert "sophia/openai/gpt-oss-120b" in out
     assert "metis/google/gemma-4-31B-it" in out
-    assert "pilot" in out and "static" in out
+    assert "always on" in out  # static deployments never cold-start
+    # An alias finds the same deployments as the canonical name.
+    assert "sophia/openai" in run("deployments", "ls", "-m", "gpt-oss-120b")
+    assert "No deployments match" in run("deployments", "ls", "zzz*")
 
     out = run("deployments", "ls", "--model", "google/gemma-4-31B-it")
     assert "sophia" not in out and "metis" in out
@@ -114,7 +213,7 @@ def test_deployments_ls_and_get(gateway: FakeGateway) -> None:
 
     # Static deployments fall back to the listing when no pilot matches.
     out = run("deployments", "get", "metis/google/gemma-4-31B-it")
-    assert "StaticDeployment" in out and "gemma-4-31B-it" in out
+    assert "always on" in out and "google/gemma-4-31B-it" in out
 
 
 def gateway_pilot_detail() -> dict[str, Any]:
@@ -295,7 +394,7 @@ def test_chat_uses_shared_default_and_environment_precedence(
     )
 
     run("chat", "--no-stream", "hello", input="")
-    assert gateway.last_json["model"] == "mistral-large-4"
+    assert gateway.last_json["model"] == "nemochonk-flash"
 
     monkeypatch.setenv("ALCF_AI_MODEL", "gpt-oss-120b")
     run("chat", "--no-stream", "hello", input="")
@@ -642,7 +741,7 @@ def test_staging_cli_round_trip(
     # A directory needs -r, as with cp.
     Path("dir").mkdir()
     result = runner.invoke(cli, ["staging", "upload", "dir"])
-    assert result.exit_code != 0 and "recursive" in str(result.exception)
+    assert result.exit_code != 0 and "pass -r" in click.unstyle(result.output)
 
 
 def test_singular_aliases() -> None:

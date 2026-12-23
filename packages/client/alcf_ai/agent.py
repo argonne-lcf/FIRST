@@ -29,6 +29,8 @@ from tomlkit.exceptions import TOMLKitError
 
 from first_common.schema.resources.read import ModelPublic
 
+from .inference import slugify
+
 logger = logging.getLogger(__name__)
 
 _AUTO_APPROVE_OVERWRITES: ContextVar[bool] = ContextVar(
@@ -118,6 +120,7 @@ class AgentModel:
     context_window: int | None
     endpoints: tuple[str, ...]
     capabilities: ModelCapabilities
+    aliases: tuple[str, ...] = ()
 
     @classmethod
     def from_summary(cls, m: ModelPublic) -> "AgentModel":
@@ -127,6 +130,7 @@ class AgentModel:
             context_window=m.max_model_len,
             endpoints=tuple(m.supported_endpoints),
             capabilities=ModelCapabilities.model_validate(m.capabilities),
+            aliases=tuple(m.aliases),
         )
 
     @property
@@ -180,6 +184,13 @@ def _supported_modalities(modalities: list[str], allowed: tuple[str, ...]) -> li
 
 def federated_url(base_url: str) -> str:
     return f"{base_url.rstrip('/')}/federated/v1"
+
+
+def route_url(base_url: str, deployment: str | None = None) -> str:
+    """The OpenAI-style base URL: federated, or pinned to one ``deployment``."""
+    if deployment is None:
+        return federated_url(base_url)
+    return f"{base_url.rstrip('/')}/deployments/{slugify(deployment)}/v1"
 
 
 def token_helper_command() -> list[str] | None:
@@ -265,6 +276,32 @@ def _confirm_overwrite(path: Path) -> None:
         )
 
 
+def _write_config_files(files: list[tuple[Path, str]]) -> None:
+    """Confirm every changed file, then back up and atomically replace them."""
+    pending: list[tuple[Path, Path, str, bytes | None]] = []
+    for path, content in files:
+        # Write through symlinks (e.g. dotfile managers) rather than replacing them.
+        target = path.resolve()
+        target.parent.mkdir(exist_ok=True, parents=True)
+        try:
+            existing: bytes | None = target.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        if existing == content.encode():
+            continue
+        if existing is not None:
+            _confirm_overwrite(path)
+        pending.append((path, target, content, existing))
+
+    for path, target, content, existing in pending:
+        if existing is not None:
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = target.with_name(f"{target.name}.bak.{timestamp}")
+            shutil.copy2(target, backup)
+            logger.info(f"Backed up your previous {path.name} as {backup.name}")
+        _replace_file(target, content, keep_mode=existing is not None)
+
+
 def _write_config_file(path: Path, content: str) -> None:
     """
     Atomically write ``content`` to ``path``.
@@ -272,28 +309,15 @@ def _write_config_file(path: Path, content: str) -> None:
     If the file already exists with different contents, a copy is first saved
     alongside it as ``<name>.bak.<timestamp>``.
     """
-    # Write through symlinks (e.g. dotfile managers) rather than replacing them.
-    target = path.resolve()
-    target.parent.mkdir(exist_ok=True, parents=True)
+    _write_config_files([(path, content)])
 
-    try:
-        existing: bytes | None = target.read_bytes()
-    except FileNotFoundError:
-        existing = None
-    if existing == content.encode():
-        return
-    if existing is not None:
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        _confirm_overwrite(path)
-        backup = target.with_name(f"{target.name}.bak.{timestamp}")
-        shutil.copy2(target, backup)
-        logger.info(f"Backed up {path} to {backup}")
 
+def _replace_file(target: Path, content: str, *, keep_mode: bool) -> None:
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(content)
-        if existing is not None:
+        if keep_mode:
             shutil.copymode(target, tmp)
         os.replace(tmp, target)
     except BaseException:
@@ -301,12 +325,115 @@ def _write_config_file(path: Path, content: str) -> None:
         raise
 
 
+def _write_generated_json(path: Path, data: dict[str, Any]) -> None:
+    """Write a file only alcf-ai ever writes: nothing to confirm or back up."""
+    path.parent.mkdir(exist_ok=True, parents=True)
+    _replace_file(path, json.dumps(data, indent=2) + "\n", keep_mode=False)
+
+
 def _write_json(path: Path, config: dict[str, Any]) -> None:
     _write_config_file(path, json.dumps(config, indent=2) + "\n")
 
 
 def _write_toml(path: Path, config: tomlkit.TOMLDocument) -> None:
+    # Round trips can change blank lines; don't prompt or back up for those.
+    if path.is_file() and _load_toml(path) == config:
+        return
     _write_config_file(path, tomlkit.dumps(config))
+
+
+# --- Migration from alcf-ai 0.x -------------------------------------------------------
+
+# alcf-ai 0.x registered one provider per cluster, each at a deprecated
+# {gateway}/resource_server/{cluster}/{framework}/v1 URL.
+_LEGACY_ROUTE = "/resource_server/"
+
+
+def _legacy_providers(
+    providers: Any, url_of: Callable[[dict[str, Any]], Any]
+) -> set[str]:
+    """
+    Keys of the per-cluster providers alcf-ai 0.x generated.  They carry our
+    provider ID or display name, so a provider the user wrote is never matched.
+    """
+    if not isinstance(providers, dict):
+        return set()
+    return {
+        str(key)
+        for key, p in providers.items()
+        if isinstance(p, dict)
+        and _LEGACY_ROUTE in str(url_of(p) or "")
+        and (
+            str(key).startswith(PROVIDER_KEY)
+            or str(p.get("name", "")).startswith(PROVIDER_NAME)
+        )
+    }
+
+
+def _model_id(models: list[AgentModel], name: str) -> str | None:
+    """The canonical ID of the configured model called ``name`` (or an alias)."""
+    return next((m.id for m in models if name == m.id or name in m.aliases), None)
+
+
+def _migrate_model_refs(
+    value: Any, legacy: set[str], new_key: str, models: list[AgentModel]
+) -> tuple[Any, set[str]]:
+    """
+    Rewrite every ``{legacy provider}/{model}`` string within ``value`` to the
+    federated provider.  Also returns the references to models that are not
+    configured: they are left alone, so their providers must be kept.
+    """
+    if isinstance(value, dict):
+        pairs = {
+            k: _migrate_model_refs(v, legacy, new_key, models) for k, v in value.items()
+        }
+        return (
+            {k: v for k, (v, _) in pairs.items()},
+            set().union(*(kept for _, kept in pairs.values())),
+        )
+    if isinstance(value, list):
+        items = [_migrate_model_refs(v, legacy, new_key, models) for v in value]
+        return [v for v, _ in items], set().union(*(kept for _, kept in items))
+    if isinstance(value, str):
+        if value in legacy:
+            return new_key, set()
+        provider, _, name = value.partition("/")
+        if provider in legacy and name:
+            if "*" in name:  # e.g. pi's enabledModels: "{provider}/*"
+                return f"{new_key}/{name}", set()
+            if model_id := _model_id(models, name):
+                return f"{new_key}/{model_id}", set()
+            return value, {value}
+    return value, set()
+
+
+def _providers_of(refs: set[str]) -> set[str]:
+    return {ref.partition("/")[0] for ref in refs}
+
+
+def _report_migration(migrated: set[str], unmapped: set[str]) -> None:
+    if migrated:
+        logger.info(
+            f"Replacing {len(migrated)} per-cluster provider(s) from alcf-ai 0.x "
+            f"with the federated provider: {', '.join(sorted(migrated))}"
+        )
+    if unmapped:
+        logger.warning(
+            f"Kept {', '.join(sorted(_providers_of(unmapped)))}, because your settings "
+            f"use {', '.join(sorted(unmapped))} and no such model is being configured. "
+            "Its cluster URL is deprecated: choose another model, then re-run this "
+            "command."
+        )
+
+
+def warn_if_legacy(path: Path, fix: str) -> None:
+    """Warn when the config file at ``path`` still targets the 0.x cluster URLs."""
+    try:
+        legacy = _LEGACY_ROUTE in path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return
+    if legacy:
+        logger.warning(f"{path} still uses deprecated per-cluster URLs. {fix}")
 
 
 # --- opencode ---------------------------------------------------------------------
@@ -419,6 +546,7 @@ def _configure_opencode_v1(
     models: list[AgentModel],
     token_helper: list[str] | None,
     provider_id: str | None,
+    deployment: str | None,
 ) -> None:
     providers = config.setdefault("provider", {})
     # An earlier release wrote the bare key, which the plugin does not match.
@@ -427,7 +555,7 @@ def _configure_opencode_v1(
         "name": PROVIDER_NAME,
         "npm": "@ai-sdk/openai-compatible",
         "options": {
-            "baseURL": federated_url(base_url),
+            "baseURL": route_url(base_url, deployment),
             "apiKey": "alcf-ai-auto-refresh" if token_helper else api_key,
         },
         "models": {m.id: opencode_model_entry(m) for m in models},
@@ -448,6 +576,8 @@ def _configure_opencode_v2(
     models: list[AgentModel],
     token_helper: list[str] | None,
     provider_id: str | None,
+    deployment: str | None,
+    retained_legacy: set[str],
 ) -> None:
     providers = config.setdefault("providers", {})
     # An earlier release wrote the bare key, which the plugin does not match.
@@ -456,7 +586,7 @@ def _configure_opencode_v2(
         "name": PROVIDER_NAME,
         "package": "@opencode/ai/providers/openai-compatible",
         "settings": {
-            "baseURL": federated_url(base_url),
+            "baseURL": route_url(base_url, deployment),
             "apiKey": "alcf-ai-auto-refresh" if token_helper else api_key,
             "headerTimeout": False,
             "chunkTimeout": False,
@@ -467,7 +597,11 @@ def _configure_opencode_v2(
     # Drop entries an earlier run wrote in the V1 schema.
     legacy_providers = config.get("provider")
     if isinstance(legacy_providers, dict):
-        for key in [k for k in legacy_providers if k.startswith(PROVIDER_KEY)]:
+        for key in [
+            k
+            for k in legacy_providers
+            if k.startswith(PROVIDER_KEY) and k not in retained_legacy
+        ]:
             del legacy_providers[key]
         if not legacy_providers:
             del config["provider"]
@@ -491,6 +625,32 @@ def _configure_opencode_v2(
             del config["plugin"]
 
 
+def _migrate_opencode_config(
+    config: dict[str, Any], models: list[AgentModel], new_key: str
+) -> set[str]:
+    """Drop unused 0.x providers and return those needed by model references."""
+    tables = {
+        "provider": lambda p: (p.get("options") or {}).get("baseURL"),
+        "providers": lambda p: (p.get("settings") or {}).get("baseURL"),
+    }
+    legacy = {
+        table: _legacy_providers(config.get(table), url_of) - {new_key}
+        for table, url_of in tables.items()
+    }
+    if not (keys := set().union(*legacy.values())):
+        return set()
+    unmapped: set[str] = set()
+    for name in [k for k in config if k not in tables]:
+        config[name], refs = _migrate_model_refs(config[name], keys, new_key, models)
+        unmapped |= refs
+    drop = keys - _providers_of(unmapped)
+    for table, found in legacy.items():
+        for key in found & drop:
+            del config[table][key]
+    _report_migration(drop, unmapped)
+    return keys & _providers_of(unmapped)
+
+
 def _update_opencode_config(
     config: dict[str, Any],
     base_url: str,
@@ -499,7 +659,11 @@ def _update_opencode_config(
     token_helper: list[str] | None,
     version: str | None,
     provider_id: str | None = None,
+    deployment: str | None = None,
 ) -> None:
+    retained_legacy = _migrate_opencode_config(
+        config, models, provider_id or OPENCODE_PROVIDER_KEY
+    )
     if version is None:
         try:
             version = opencode_version()
@@ -510,11 +674,18 @@ def _update_opencode_config(
             )
     if version is not None and _version_tuple(version) >= (2,):
         _configure_opencode_v2(
-            config, base_url, api_key, models, token_helper, provider_id
+            config,
+            base_url,
+            api_key,
+            models,
+            token_helper,
+            provider_id,
+            deployment,
+            retained_legacy,
         )
     else:
         _configure_opencode_v1(
-            config, base_url, api_key, models, token_helper, provider_id
+            config, base_url, api_key, models, token_helper, provider_id, deployment
         )
 
 
@@ -553,11 +724,19 @@ def opencode_environment(
     token_helper: list[str] | None = None,
     version: str | None = None,
     provider_id: str | None = None,
+    deployment: str | None = None,
 ) -> dict[str, str]:
     """Build an isolated opencode configuration without editing config files."""
     config: dict[str, Any] = {}
     _update_opencode_config(
-        config, base_url, api_key, [model], token_helper, version, provider_id
+        config,
+        base_url,
+        api_key,
+        [model],
+        token_helper,
+        version,
+        provider_id,
+        deployment,
     )
     config["model"] = f"{provider_id or OPENCODE_PROVIDER_KEY}/{model.id}"
     return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
@@ -566,12 +745,34 @@ def opencode_environment(
 # --- pi ---------------------------------------------------------------------------
 
 
-def pi_model_entry(model: AgentModel) -> dict[str, Any]:
+# pi honors ``sessionAffinityFormat`` from 0.80.7.  Before that, its Responses
+# requests carry the session only as ``session_id``, which the gateway does not
+# accept (nginx drops header names with underscores), while its Chat Completions
+# requests also send the supported ``x-session-affinity``.
+_PI_SESSION_FORMAT_VERSION = (0, 80, 7)
+
+
+def pi_version() -> str | None:
+    """The installed pi version, or None if it cannot be determined."""
+    if (pi := shutil.which("pi")) is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [pi, "--version"], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"\d+(?:\.\d+)+", proc.stdout + proc.stderr)
+    return match.group() if match else None
+
+
+def pi_model_entry(model: AgentModel, *, use_responses: bool = True) -> dict[str, Any]:
     caps = model.capabilities
+    responses = model.supports_responses and (use_responses or not model.supports_chat)
     entry: dict[str, Any] = {
         "id": model.id,
         "name": model.name,
-        "api": "openai-responses" if model.supports_responses else "openai-completions",
+        "api": "openai-responses" if responses else "openai-completions",
     }
     # pi's models.json schema knows only text/image
     if inputs := _supported_modalities(caps.input_modalities, ("text", "image")):
@@ -591,6 +792,37 @@ def pi_model_entry(model: AgentModel) -> dict[str, Any]:
     return entry
 
 
+def _migrate_pi_config(
+    providers: dict[str, Any],
+    settings: dict[str, Any],
+    models: list[AgentModel],
+    new_key: str,
+) -> None:
+    """Drop the providers alcf-ai 0.x wrote, repointing pi's default model."""
+    legacy = _legacy_providers(providers, lambda p: p.get("baseUrl")) - {new_key}
+    if not legacy:
+        return
+    unmapped: set[str] = set()
+    if (default := settings.get("defaultProvider")) in legacy:
+        name = settings.get("defaultModel")
+        if name is None:
+            settings["defaultProvider"] = new_key
+        elif model_id := _model_id(models, str(name)):
+            settings["defaultProvider"] = new_key
+            settings["defaultModel"] = model_id
+        else:
+            unmapped.add(f"{default}/{name}")
+    if "enabledModels" in settings:
+        settings["enabledModels"], refs = _migrate_model_refs(
+            settings["enabledModels"], legacy, new_key, models
+        )
+        unmapped |= refs
+    drop = legacy - _providers_of(unmapped)
+    for key in drop:
+        del providers[key]
+    _report_migration(drop, unmapped)
+
+
 def configure_pi(
     base_url: str,
     api_key: str,
@@ -599,11 +831,27 @@ def configure_pi(
     token_helper: list[str] | None = None,
     provider_id: str | None = None,
     replace_default: bool = False,
+    version: str | None = None,
 ) -> Path:
     path = Path.home() / ".pi" / "agent" / "models.json"
+    settings_path = path.with_name("settings.json")
     config = _load_json(path)
+    settings = _load_json(settings_path)
+    key = provider_id or PROVIDER_KEY
     providers = config.setdefault("providers", {})
-    providers[provider_id or PROVIDER_KEY] = {
+    _migrate_pi_config(providers, settings, models, key)
+
+    version = version or pi_version()
+    use_responses = (
+        version is None or _version_tuple(version) >= _PI_SESSION_FORMAT_VERSION
+    )
+    if not use_responses:
+        logger.warning(
+            f"pi {version} sends session IDs the gateway can use only with Chat "
+            "Completions, so models are configured for that API. Upgrade pi to "
+            "0.80.7 or newer and re-run this command to use the Responses API."
+        )
+    providers[key] = {
         "baseUrl": federated_url(base_url),
         "api": "openai-completions",
         # pi runs a "!"-prefixed value as a shell command.
@@ -614,17 +862,19 @@ def configure_pi(
             "sendSessionAffinityHeaders": True,
             "sessionAffinityFormat": "openrouter",
         },
-        "models": [pi_model_entry(m) for m in models],
+        "models": [pi_model_entry(m, use_responses=use_responses) for m in models],
     }
-    settings_path = path.with_name("settings.json")
-    settings = _load_json(settings_path)
     if replace_default or not (
         settings.get("defaultProvider") and settings.get("defaultModel")
     ):
         settings["defaultProvider"] = provider_id or PROVIDER_KEY
         settings["defaultModel"] = models[0].id
-    _write_json(path, config)
-    _write_json(settings_path, settings)
+    _write_config_files(
+        [
+            (path, json.dumps(config, indent=2) + "\n"),
+            (settings_path, json.dumps(settings, indent=2) + "\n"),
+        ]
+    )
     return path
 
 
@@ -781,6 +1031,9 @@ def configure_codex(
     With a ``token_helper``, Codex >= 0.118.0 runs it to refresh the token;
     older versions get ``api_key`` embedded instead. By default a reusable
     ``alcf`` external profile is written; use ``profile=None`` for the base config.
+
+    An existing default model is kept unless Codex can no longer serve it or
+    ``set_default`` asks for the first of ``models``.
     """
     codex_home = _codex_home()
     path = (
@@ -844,7 +1097,46 @@ def configure_codex(
             "wire_api": "chat",
         }
         assignments += [(m, chat_provider_id) for m in chat_models]
+    legacy = _legacy_providers(providers, lambda p: p.get("base_url")) - {
+        base_provider_id,
+        chat_provider_id,
+    }
+    assigned_models = [m for m, _ in assignments]
+    unmapped: set[str] = set()
+    profiles = config.get("profiles", {})
+    if isinstance(profiles, dict):
+        for profile_config in profiles.values():
+            if not isinstance(profile_config, dict):
+                continue
+            old_provider = profile_config.get("model_provider")
+            if old_provider not in legacy:
+                continue
+            profile_model = str(profile_config.get("model", ""))
+            model_id = _model_id(assigned_models, profile_model)
+            if model_id is None:
+                unmapped.add(f"{old_provider}/{profile_model}")
+            else:
+                profile_config["model"] = model_id
+                profile_config["model_provider"] = next(
+                    key for m, key in assignments if m.id == model_id
+                )
+    drop = legacy - _providers_of(unmapped)
+    for key in drop:
+        del providers[key]
+    _report_migration(drop, unmapped)
     config["model_providers"] = providers
+
+    # The default used a provider that was just removed: keep its model if the
+    # federated provider serves it.
+    if config.get("model_provider") in legacy:
+        model_id = _model_id(assigned_models, default_model_id)
+        if model_id is None:
+            replace_incompatible_default = True
+        else:
+            config["model"] = model_id
+            config["model_provider"] = next(
+                key for m, key in assignments if m.id == model_id
+            )
 
     # Preserve existing models unless Codex can no longer serve the default.
     if assignments:
@@ -885,7 +1177,7 @@ def configure_codex(
         for model, provider in assignments:
             slug = model.id.replace("/", "-")
             catalog_path = codex_home / "catalogs" / f"{slug}.json"
-            _write_json(
+            _write_generated_json(
                 catalog_path,
                 build_codex_catalog(upstream, prompt_text, model, version),
             )
@@ -908,6 +1200,47 @@ def configure_codex(
     return path
 
 
+def legacy_codex_profiles(codex_home: Path) -> list[Path]:
+    """Per-model profiles alcf-ai 0.x generated for the per-cluster URLs."""
+
+    def is_legacy(path: Path) -> bool:
+        try:
+            return _LEGACY_ROUTE in path.read_text()
+        except (OSError, UnicodeDecodeError):
+            return False
+
+    return sorted(p for p in codex_home.glob("alcf-*.config.toml") if is_legacy(p))
+
+
+def codex_launch_catalog(model: AgentModel, version: str) -> Path | None:
+    """
+    Write a model catalog for a one-shot launch, so Codex knows the model's
+    limits instead of falling back to generic metadata.  It lives in our cache
+    directory, not in the user's Codex configuration.  None if unavailable.
+    """
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    directory = cache / "alcf-ai" / f"codex-{version}"
+    upstream_path = directory / "upstream.json"
+    try:
+        try:
+            cached = _load_json(upstream_path)
+        except ConfigLoadError:
+            cached = {}
+        if "catalog" not in cached:
+            catalog, prompt = fetch_codex_catalog(version)
+            cached = {"catalog": catalog, "prompt": prompt}
+            _write_generated_json(upstream_path, cached)
+        path = directory / f"{slugify(model.id)}.json"
+        _write_generated_json(
+            path,
+            build_codex_catalog(cached["catalog"], cached["prompt"], model, version),
+        )
+        return path
+    except (httpx.HTTPError, OSError, ValueError, KeyError) as err:
+        logger.warning(f"Launching without a Codex model catalog: {err}")
+        return None
+
+
 def _toml_string(value: str) -> str:
     """Render a Python string as a TOML basic string."""
     return tomlkit.string(value).as_string()
@@ -920,6 +1253,8 @@ def codex_launch(
     *,
     version: str | None = None,
     provider_id: str | None = None,
+    deployment: str | None = None,
+    catalog_path: Path | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Build one-shot Codex settings, leaving existing config files untouched."""
     version = version or codex_version()
@@ -948,7 +1283,7 @@ def codex_launch(
     overrides = {
         "model_provider": _toml_string(provider),
         f"{provider_path}.name": _toml_string(provider_name),
-        f"{provider_path}.base_url": _toml_string(federated_url(base_url)),
+        f"{provider_path}.base_url": _toml_string(route_url(base_url, deployment)),
         f"{provider_path}.wire_api": _toml_string(wire_api),
     }
     if not (
@@ -958,6 +1293,8 @@ def codex_launch(
         overrides[f"{provider_path}.env_key"] = _toml_string("ALCF_API_KEY")
     if model.context_window:
         overrides["model_context_window"] = str(model.context_window)
+    if catalog_path is not None:
+        overrides["model_catalog_json"] = _toml_string(str(catalog_path))
 
     args = ["--model", model.id]
     for key, value in overrides.items():
@@ -982,12 +1319,16 @@ def claude_profile_path(profile: str) -> Path:
 
 
 def claude_environment(
-    base_url: str, api_key: str, default: AgentModel
+    base_url: str,
+    api_key: str,
+    default: AgentModel,
+    *,
+    deployment: str | None = None,
 ) -> dict[str, str]:
     """Build isolated Claude Code environment overrides for one model."""
     env = {
         # Claude Code appends /v1/messages.
-        "ANTHROPIC_BASE_URL": f"{base_url.rstrip('/')}/federated",
+        "ANTHROPIC_BASE_URL": route_url(base_url, deployment).removesuffix("/v1"),
         "ANTHROPIC_AUTH_TOKEN": api_key,
         "ANTHROPIC_MODEL": default.id,
         "ANTHROPIC_DEFAULT_OPUS_MODEL": default.id,
@@ -1050,10 +1391,16 @@ def configure_claude(
     return path
 
 
-def aider_environment(base_url: str, api_key: str, model: AgentModel) -> dict[str, str]:
-    """Build one-shot Aider environment overrides for the federated route."""
+def aider_environment(
+    base_url: str,
+    api_key: str,
+    model: AgentModel,
+    *,
+    deployment: str | None = None,
+) -> dict[str, str]:
+    """Build one-shot Aider environment overrides for the gateway route."""
     return {
-        "OPENAI_API_BASE": federated_url(base_url),
+        "OPENAI_API_BASE": route_url(base_url, deployment),
         "OPENAI_API_KEY": api_key,
         "AIDER_MODEL": f"openai/{model.id}",
     }
