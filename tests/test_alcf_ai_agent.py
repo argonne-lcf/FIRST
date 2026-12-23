@@ -1023,6 +1023,28 @@ def test_configure_codex_refuses_unparseable_config(
     assert path.read_text() == "model = ["
 
 
+def test_configure_codex_refuses_unparseable_generated_profile(
+    home: Path, models: list[AgentModel]
+) -> None:
+    model = next(m for m in models if m.supports_responses)
+    path = home / ".codex" / "alcf-openai-gpt-oss-120b.config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("model = [")
+
+    with pytest.raises(ConfigLoadError) as exc_info:
+        configure_codex(
+            BASE_URL,
+            "tok",
+            [model],
+            version="0.120.0",
+            fetch_catalog=_fake_catalog,
+            profile=None,
+        )
+
+    assert exc_info.value.path == path
+    assert path.read_text() == "model = ["
+
+
 def _plain_output(output: str) -> str:
     """Normalize ANSI styling and Rich panel wrapping for CLI diagnostics."""
     return " ".join(click.unstyle(output).replace("│", " ").split())
@@ -1437,7 +1459,7 @@ def _add_default_model(
         json=[
             *CATALOG_MODELS,
             catalog_model(
-                "mistral-large-4",
+                "nemochonk-flash",
                 ["chat/completions", "responses", "messages"],
                 uid=4,
             ),
@@ -1459,7 +1481,7 @@ def test_agent_default_model_precedence(
 
     result = runner.invoke(cli, ["agent", "run", "aider"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
-    assert calls[-1]["env"]["AIDER_MODEL"] == "openai/mistral-large-4"
+    assert calls[-1]["env"]["AIDER_MODEL"] == "openai/nemochonk-flash"
 
     monkeypatch.setenv("ALCF_AI_MODEL", "gpt-oss-120b")
     result = runner.invoke(cli, ["agent", "run", "aider"], catch_exceptions=False)
@@ -1491,11 +1513,11 @@ def test_agent_configure_prioritizes_default_without_dropping_models(
     config = json.loads((home / ".pi" / "agent" / "models.json").read_text())
     configured = config["providers"]["alcf-inference-service"]["models"]
     assert [m["id"] for m in configured] == [
-        "mistral-large-4",
+        "nemochonk-flash",
         "google/gemma-4-31B-it",
         "openai/gpt-oss-120b",
     ]
-    assert "--model mistral-large-4" in result.output
+    assert "--model nemochonk-flash" in result.output
 
 
 # --- Upgrading a configuration written by alcf-ai 0.x --------------------------------
@@ -1545,8 +1567,12 @@ def test_opencode_upgrade_replaces_legacy_providers_and_model_refs(
     assert config["agent"]["plan"]["model"] == f"{federated}/openai/gpt-oss-120b"
 
 
+@pytest.mark.parametrize("version", ["1.18.0", "2.0.1"])
 def test_opencode_upgrade_keeps_a_provider_whose_model_is_not_configured(
-    home: Path, models: list[AgentModel], caplog: pytest.LogCaptureFixture
+    home: Path,
+    models: list[AgentModel],
+    caplog: pytest.LogCaptureFixture,
+    version: str,
 ) -> None:
     path = home / ".config" / "opencode" / "opencode.jsonc"
     path.parent.mkdir(parents=True)
@@ -1561,10 +1587,12 @@ def test_opencode_upgrade_keeps_a_provider_whose_model_is_not_configured(
             }
         )
     )
-    configure_opencode(BASE_URL, "tok", models)
+    configure_opencode(BASE_URL, "tok", models, version=version)
     config = json.loads(path.read_text())
     assert config["model"] == f"{LEGACY_TARA}/gone"
     assert LEGACY_TARA in config["provider"] and LEGACY_METIS not in config["provider"]
+    if version == "2.0.1":
+        assert set(config["providers"]) == {"alcf-inference-service-federated"}
     assert f"Kept {LEGACY_TARA}" in caplog.text
 
 
@@ -1607,6 +1635,48 @@ def test_pi_upgrade_replaces_legacy_providers_and_defaults(
     }
 
 
+def test_pi_upgrade_declining_settings_does_not_partially_write_models(
+    home: Path, models: list[AgentModel], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = home / ".pi" / "agent" / "models.json"
+    path.parent.mkdir(parents=True)
+    legacy = {"baseUrl": f"{LEGACY_BASE}/metis/api/v1", "models": []}
+    path.write_text(json.dumps({"providers": {LEGACY_METIS: legacy}}))
+    settings = path.with_name("settings.json")
+    settings.write_text(
+        json.dumps({"defaultProvider": LEGACY_METIS, "defaultModel": "gpt-oss-120b"})
+    )
+    original_models = path.read_text()
+    original_settings = settings.read_text()
+    prompts: list[str] = []
+
+    def confirm(message: str, **_: Any) -> bool:
+        prompts.append(message)
+        if str(settings) in message:
+            raise typer.Abort
+        return True
+
+    monkeypatch.setattr("alcf_ai.agent.typer.confirm", confirm)
+    approval = _AUTO_APPROVE_OVERWRITES.set(False)
+    try:
+        with pytest.raises(typer.Abort):
+            configure_pi(BASE_URL, "tok", models)
+    finally:
+        _AUTO_APPROVE_OVERWRITES.reset(approval)
+
+    assert len(prompts) == 2
+    assert path.read_text() == original_models
+    assert settings.read_text() == original_settings
+    assert list(path.parent.glob("*.bak.*")) == []
+
+    configure_pi(BASE_URL, "tok", models)
+    assert set(json.loads(path.read_text())["providers"]) == {"alcf-inference-service"}
+    assert json.loads(settings.read_text()) == {
+        "defaultProvider": "alcf-inference-service",
+        "defaultModel": "openai/gpt-oss-120b",
+    }
+
+
 @pytest.mark.parametrize("old_model", ["gpt-oss-120b", "gone"])
 def test_codex_upgrade_moves_the_default_to_the_federated_provider(
     home: Path, models: list[AgentModel], old_model: str
@@ -1634,6 +1704,57 @@ base_url = "{HANDWRITTEN}"
     assert config["model_provider"] == "alcf-inference-service"
     assert config["model"] == "openai/gpt-oss-120b"
     assert set(config["model_providers"]) == {"mine", "alcf-inference-service"}
+
+
+def test_codex_upgrade_migrates_inline_profile_provider_references(
+    home: Path, models: list[AgentModel], caplog: pytest.LogCaptureFixture
+) -> None:
+    path = home / ".codex" / "alcf.config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        f"""
+model = "gpt-oss-120b"
+model_provider = "{LEGACY_METIS}"
+
+[model_providers.{LEGACY_METIS}]
+name = "ALCF Inference Service (Metis, Direct API)"
+base_url = "{LEGACY_BASE}/metis/api/v1"
+
+[model_providers.{LEGACY_TARA}]
+name = "ALCF Inference Service (Tara, Direct API)"
+base_url = "{LEGACY_BASE}/tara/api/v1"
+
+[profiles.configured]
+model = "gpt-oss-120b"
+model_provider = "{LEGACY_METIS}"
+
+[profiles.unconfigured]
+model = "gone"
+model_provider = "{LEGACY_TARA}"
+"""
+    )
+
+    configure_codex(
+        BASE_URL, "tok", models, version="0.134.0", fetch_catalog=_fake_catalog
+    )
+
+    config = tomlkit.parse(path.read_text()).unwrap()
+    assert config["model"] == "openai/gpt-oss-120b"
+    assert config["model_provider"] == "alcf-inference-service"
+    assert config["profiles"]["configured"] == {
+        "model": "openai/gpt-oss-120b",
+        "model_provider": "alcf-inference-service",
+    }
+    assert config["profiles"]["unconfigured"] == {
+        "model": "gone",
+        "model_provider": LEGACY_TARA,
+    }
+    assert set(config["model_providers"]) == {
+        LEGACY_TARA,
+        "alcf-inference-service",
+    }
+    assert f"Kept {LEGACY_TARA}" in caplog.text
+    assert f"{LEGACY_TARA}/gone" in caplog.text
 
 
 def test_toml_differing_only_in_blank_lines_is_left_alone(tmp_path: Path) -> None:

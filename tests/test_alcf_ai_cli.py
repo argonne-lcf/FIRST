@@ -54,7 +54,7 @@ def _add_default_model(gateway: FakeGateway) -> None:
         json=[
             *CATALOG_MODELS,
             catalog_model(
-                "mistral-large-4",
+                "nemochonk-flash",
                 ["chat/completions", "responses", "messages"],
                 uid=4,
             ),
@@ -94,22 +94,50 @@ def test_models_get_shows_capabilities_and_deployments() -> None:
     out = run("models", "get", "gpt-oss-120b")
     assert "GPT-OSS 120B" in out
     assert "low, medium, high (default: medium)" in out
+    assert "chat/completions, responses, messages" in out
     assert "sophia/openai/gpt-oss-120b" in out
     assert "ready" in out
     assert "Your limits" in out and "5,000 tokens/min" in out
 
 
-def test_models_get_shows_zero_rates_as_no_limit(gateway: FakeGateway) -> None:
-    unlimited = {
-        **CATALOG_MODELS[0],
-        "limits": {"tpm": 0, "rpm": 0, "max_user_concurrency": 16},
-    }
-    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(200, json=[unlimited])
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        (
+            {"tpm": 0, "rpm": 0, "max_user_concurrency": 16},
+            "16 concurrent requests · no request or token rate limit",
+        ),
+        (
+            {"tpm": 5000, "rpm": 0, "max_user_concurrency": 16},
+            "16 concurrent requests · 5,000 tokens/min · no request rate limit",
+        ),
+        (
+            {"tpm": 0, "rpm": 60, "max_user_concurrency": 16},
+            "16 concurrent requests · 60 requests/min · no token rate limit",
+        ),
+    ],
+)
+def test_models_get_describes_zero_rates(
+    gateway: FakeGateway, limits: dict[str, int], expected: str
+) -> None:
+    model = {**CATALOG_MODELS[0], "limits": limits}
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(200, json=[model])
     gateway.routes["GET /api/catalog/v1/models/openai/gpt-oss-120b"] = httpx.Response(
-        200, json=unlimited
+        200, json=model
     )
     out = run("models", "get", "openai/gpt-oss-120b")
-    assert "16 concurrent requests · no request or token rate limit" in out
+    assert expected in out
+
+
+def test_models_get_shows_placeholder_for_no_endpoints(gateway: FakeGateway) -> None:
+    model = {**CATALOG_MODELS[0], "supported_endpoints": []}
+    gateway.routes["GET /api/catalog/v1/models"] = httpx.Response(200, json=[model])
+    gateway.routes["GET /api/catalog/v1/models/openai/gpt-oss-120b"] = httpx.Response(
+        200, json=model
+    )
+    out = run("models", "get", "openai/gpt-oss-120b")
+    endpoints = next(line for line in out.splitlines() if "Endpoints" in line)
+    assert endpoints.split() == ["Endpoints", "—"]
 
 
 def test_models_that_cannot_start_are_unavailable(gateway: FakeGateway) -> None:
@@ -126,6 +154,22 @@ def test_models_that_cannot_start_are_unavailable(gateway: FakeGateway) -> None:
     out = run("models", "ls")
     assert out.count("unavailable") == 3  # both rows and the legend
     assert "offline" not in out
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--default-cluster", "tara", "claude"],
+        ["--default-cluster=tara", "claude"],
+    ],
+)
+def test_agent_run_rejects_removed_cluster_before_agent(args: list[str]) -> None:
+    result = runner.invoke(cli, ["agent", "run", *args])
+    assert result.exit_code == 2
+    assert "Invalid value for --default-cluster" in result.output
+    assert "removed in alcf-ai 1.0" in result.output
+    assert "--deployment" in result.output
+    assert "Missing argument" not in result.output
 
 
 def test_removed_commands_name_their_replacement() -> None:
@@ -349,7 +393,7 @@ def test_chat_uses_shared_default_and_environment_precedence(
     )
 
     run("chat", "--no-stream", "hello", input="")
-    assert gateway.last_json["model"] == "mistral-large-4"
+    assert gateway.last_json["model"] == "nemochonk-flash"
 
     monkeypatch.setenv("ALCF_AI_MODEL", "gpt-oss-120b")
     run("chat", "--no-stream", "hello", input="")

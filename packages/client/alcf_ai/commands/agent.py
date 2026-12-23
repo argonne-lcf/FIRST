@@ -58,14 +58,25 @@ def _is_default_parameter(ctx: typer.Context, name: str) -> bool:
     return source is None or source.name == ParameterSource.DEFAULT.name
 
 
+def _raise_removed_default_cluster() -> None:
+    raise typer.BadParameter(
+        "removed in alcf-ai 1.0. The gateway now chooses the cluster; to pin "
+        "one, use --deployment (see `alcf-ai deployments ls`)",
+        param_hint="--default-cluster",
+    )
+
+
 def _reject_removed_options(args: list[str]) -> None:
     """Unknown options are forwarded to the agent, so catch 0.x ones here."""
     if any(a.split("=")[0] == "--default-cluster" for a in args):
-        raise typer.BadParameter(
-            "removed in alcf-ai 1.0. The gateway now chooses the cluster; to pin "
-            "one, use --deployment (see `alcf-ai deployments ls`)",
-            param_hint="--default-cluster",
-        )
+        _raise_removed_default_cluster()
+
+
+def _reject_default_cluster_option(value: str | None) -> str | None:
+    """Reject eagerly, before Click validates the required agent argument."""
+    if value is not None:
+        _raise_removed_default_cluster()
+    return value
 
 
 def _launch_model(ctx: typer.Context, agent: LaunchAgent, model: str) -> AgentModel:
@@ -121,6 +132,15 @@ def run(
             "-d",
             help="Pin the agent to one deployment (see `alcf-ai deployments ls`) "
             "instead of letting the gateway choose",
+        ),
+    ] = None,
+    _default_cluster: Annotated[
+        str | None,
+        typer.Option(
+            "--default-cluster",
+            callback=_reject_default_cluster_option,
+            hidden=True,
+            is_eager=True,
         ),
     ] = None,
 ) -> None:

@@ -88,7 +88,7 @@ uvx alcf-ai embed -m google/embeddinggemma-300m "first text" "second text"
 ```
 
 Without `-m`, `chat` and the agent commands use `$ALCF_AI_MODEL` if it is set,
-then `mistral-large-4`, then the first chat model available to you.
+then `nemochonk-flash`, then the first chat model available to you.
 
 ## Coding agents
 

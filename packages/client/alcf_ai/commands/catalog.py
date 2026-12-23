@@ -246,6 +246,11 @@ def _limits(limits: UsageLimits) -> str:
         parts.append(f"{fmt_int(limits.tpm)} tokens/min")
     if not limits.rpm and not limits.tpm:
         parts.append("no request or token rate limit")
+    else:
+        if not limits.rpm:
+            parts.append("no request rate limit")
+        if not limits.tpm:
+            parts.append("no token rate limit")
     return " · ".join(parts)
 
 
@@ -265,7 +270,7 @@ def models_get(ctx: typer.Context, name: str, as_json: bool = JsonFlag) -> None:
     facts.add_row("Your limits", _limits(m.limits))
     if m.aliases:
         facts.add_row("Also known as", ", ".join(m.aliases))
-    facts.add_row("Endpoints", ", ".join(m.supported_endpoints))
+    facts.add_row("Endpoints", ", ".join(m.supported_endpoints) or "—")
     if m.max_model_len is not None:
         facts.add_row("Context", f"{fmt_int(m.max_model_len)} tokens")
     if modalities := caps.get("input_modalities"):

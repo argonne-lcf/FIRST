@@ -276,6 +276,32 @@ def _confirm_overwrite(path: Path) -> None:
         )
 
 
+def _write_config_files(files: list[tuple[Path, str]]) -> None:
+    """Confirm every changed file, then back up and atomically replace them."""
+    pending: list[tuple[Path, Path, str, bytes | None]] = []
+    for path, content in files:
+        # Write through symlinks (e.g. dotfile managers) rather than replacing them.
+        target = path.resolve()
+        target.parent.mkdir(exist_ok=True, parents=True)
+        try:
+            existing: bytes | None = target.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        if existing == content.encode():
+            continue
+        if existing is not None:
+            _confirm_overwrite(path)
+        pending.append((path, target, content, existing))
+
+    for path, target, content, existing in pending:
+        if existing is not None:
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = target.with_name(f"{target.name}.bak.{timestamp}")
+            shutil.copy2(target, backup)
+            logger.info(f"Backed up your previous {path.name} as {backup.name}")
+        _replace_file(target, content, keep_mode=existing is not None)
+
+
 def _write_config_file(path: Path, content: str) -> None:
     """
     Atomically write ``content`` to ``path``.
@@ -283,24 +309,7 @@ def _write_config_file(path: Path, content: str) -> None:
     If the file already exists with different contents, a copy is first saved
     alongside it as ``<name>.bak.<timestamp>``.
     """
-    # Write through symlinks (e.g. dotfile managers) rather than replacing them.
-    target = path.resolve()
-    target.parent.mkdir(exist_ok=True, parents=True)
-
-    try:
-        existing: bytes | None = target.read_bytes()
-    except FileNotFoundError:
-        existing = None
-    if existing == content.encode():
-        return
-    if existing is not None:
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        _confirm_overwrite(path)
-        backup = target.with_name(f"{target.name}.bak.{timestamp}")
-        shutil.copy2(target, backup)
-        logger.info(f"Backed up your previous {path.name} as {backup.name}")
-
-    _replace_file(target, content, keep_mode=existing is not None)
+    _write_config_files([(path, content)])
 
 
 def _replace_file(target: Path, content: str, *, keep_mode: bool) -> None:
@@ -328,7 +337,7 @@ def _write_json(path: Path, config: dict[str, Any]) -> None:
 
 def _write_toml(path: Path, config: tomlkit.TOMLDocument) -> None:
     # Round trips can change blank lines; don't prompt or back up for those.
-    if path.is_file() and tomlkit.parse(path.read_text()) == config:
+    if path.is_file() and _load_toml(path) == config:
         return
     _write_config_file(path, tomlkit.dumps(config))
 
@@ -568,6 +577,7 @@ def _configure_opencode_v2(
     token_helper: list[str] | None,
     provider_id: str | None,
     deployment: str | None,
+    retained_legacy: set[str],
 ) -> None:
     providers = config.setdefault("providers", {})
     # An earlier release wrote the bare key, which the plugin does not match.
@@ -587,7 +597,11 @@ def _configure_opencode_v2(
     # Drop entries an earlier run wrote in the V1 schema.
     legacy_providers = config.get("provider")
     if isinstance(legacy_providers, dict):
-        for key in [k for k in legacy_providers if k.startswith(PROVIDER_KEY)]:
+        for key in [
+            k
+            for k in legacy_providers
+            if k.startswith(PROVIDER_KEY) and k not in retained_legacy
+        ]:
             del legacy_providers[key]
         if not legacy_providers:
             del config["provider"]
@@ -613,8 +627,8 @@ def _configure_opencode_v2(
 
 def _migrate_opencode_config(
     config: dict[str, Any], models: list[AgentModel], new_key: str
-) -> None:
-    """Drop the providers alcf-ai 0.x wrote, repointing any model that uses them."""
+) -> set[str]:
+    """Drop unused 0.x providers and return those needed by model references."""
     tables = {
         "provider": lambda p: (p.get("options") or {}).get("baseURL"),
         "providers": lambda p: (p.get("settings") or {}).get("baseURL"),
@@ -624,7 +638,7 @@ def _migrate_opencode_config(
         for table, url_of in tables.items()
     }
     if not (keys := set().union(*legacy.values())):
-        return
+        return set()
     unmapped: set[str] = set()
     for name in [k for k in config if k not in tables]:
         config[name], refs = _migrate_model_refs(config[name], keys, new_key, models)
@@ -634,6 +648,7 @@ def _migrate_opencode_config(
         for key in found & drop:
             del config[table][key]
     _report_migration(drop, unmapped)
+    return keys & _providers_of(unmapped)
 
 
 def _update_opencode_config(
@@ -646,7 +661,9 @@ def _update_opencode_config(
     provider_id: str | None = None,
     deployment: str | None = None,
 ) -> None:
-    _migrate_opencode_config(config, models, provider_id or OPENCODE_PROVIDER_KEY)
+    retained_legacy = _migrate_opencode_config(
+        config, models, provider_id or OPENCODE_PROVIDER_KEY
+    )
     if version is None:
         try:
             version = opencode_version()
@@ -657,7 +674,14 @@ def _update_opencode_config(
             )
     if version is not None and _version_tuple(version) >= (2,):
         _configure_opencode_v2(
-            config, base_url, api_key, models, token_helper, provider_id, deployment
+            config,
+            base_url,
+            api_key,
+            models,
+            token_helper,
+            provider_id,
+            deployment,
+            retained_legacy,
         )
     else:
         _configure_opencode_v1(
@@ -845,8 +869,12 @@ def configure_pi(
     ):
         settings["defaultProvider"] = provider_id or PROVIDER_KEY
         settings["defaultModel"] = models[0].id
-    _write_json(path, config)
-    _write_json(settings_path, settings)
+    _write_config_files(
+        [
+            (path, json.dumps(config, indent=2) + "\n"),
+            (settings_path, json.dumps(settings, indent=2) + "\n"),
+        ]
+    )
     return path
 
 
@@ -1073,15 +1101,35 @@ def configure_codex(
         base_provider_id,
         chat_provider_id,
     }
-    for key in legacy:
+    assigned_models = [m for m, _ in assignments]
+    unmapped: set[str] = set()
+    profiles = config.get("profiles", {})
+    if isinstance(profiles, dict):
+        for profile_config in profiles.values():
+            if not isinstance(profile_config, dict):
+                continue
+            old_provider = profile_config.get("model_provider")
+            if old_provider not in legacy:
+                continue
+            profile_model = str(profile_config.get("model", ""))
+            model_id = _model_id(assigned_models, profile_model)
+            if model_id is None:
+                unmapped.add(f"{old_provider}/{profile_model}")
+            else:
+                profile_config["model"] = model_id
+                profile_config["model_provider"] = next(
+                    key for m, key in assignments if m.id == model_id
+                )
+    drop = legacy - _providers_of(unmapped)
+    for key in drop:
         del providers[key]
-    _report_migration(legacy, set())
+    _report_migration(drop, unmapped)
     config["model_providers"] = providers
 
     # The default used a provider that was just removed: keep its model if the
     # federated provider serves it.
     if config.get("model_provider") in legacy:
-        model_id = _model_id([m for m, _ in assignments], default_model_id)
+        model_id = _model_id(assigned_models, default_model_id)
         if model_id is None:
             replace_incompatible_default = True
         else:
