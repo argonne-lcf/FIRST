@@ -1,6 +1,6 @@
 import logging
 import sys
-from typing import Any
+from typing import Annotated, Any
 
 import globus_sdk
 import httpx
@@ -36,10 +36,10 @@ cli = Typer(no_args_is_help=True)
 
 cli.add_typer(auth_cli, name="auth", help="Login and get access tokens")
 for _name, _sub, _help in [
-    ("models", models_cli, "Discover and warm up Models"),
-    ("deployments", deployments_cli, "Inspect model deployments"),
-    ("clusters", clusters_cli, "Inspect cluster state"),
-    ("access-groups", access_groups_cli, "Inspect AccessGroups"),
+    ("models", models_cli, "Find a model and check its status and your limits"),
+    ("deployments", deployments_cli, "See where each model runs"),
+    ("clusters", clusters_cli, "Check cluster health and maintenance"),
+    ("access-groups", access_groups_cli, "See which groups grant you models"),
 ]:
     cli.add_typer(_sub, name=_name, help=_help)
     # Singular alias (e.g. `alcf-ai model ls`), hidden from --help.
@@ -61,19 +61,45 @@ cli.command(name="chat")(chat)
 cli.command(name="embed")(embed)
 
 
+def _print_version(value: bool) -> None:
+    if value:
+        version()
+        raise typer.Exit()
+
+
 @cli.callback()
 def _root(
     ctx: typer.Context,
-    base_url: str | None = None,
-    log_level: str = "INFO",
+    base_url: Annotated[
+        str | None,
+        typer.Option(
+            "--base-url", help="Gateway URL, including /api (default: production)."
+        ),
+    ] = None,
+    log_level: Annotated[
+        str, typer.Option("--log-level", help="DEBUG also shows full tracebacks.")
+    ] = "INFO",
+    _version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            callback=_print_version,
+            is_eager=True,
+            help="Show the version and exit.",
+        ),
+    ] = False,
 ) -> None:
     """
-    ALCF Inference Gateway CLI
+    Use the AI models hosted at ALCF.
+
+    Start with: alcf-ai auth login, then alcf-ai models ls,
+    alcf-ai chat "Hello!", or alcf-ai agent run claude.
     """
+    debug = log_level.upper() == "DEBUG"
     logging.basicConfig(
-        level=log_level,
-        format="%(name)s:%(lineno)d %(message)s",
-        handlers=[RichHandler(console=err_console)],
+        level=log_level.upper(),
+        format="%(name)s:%(lineno)d %(message)s" if debug else "%(message)s",
+        handlers=[RichHandler(console=err_console, show_time=debug, show_path=debug)],
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     client = InferenceClient(base_url)
@@ -83,9 +109,30 @@ def _root(
 
 @cli.command()
 def version() -> None:
+    """Show the installed alcf-ai version."""
     from importlib.metadata import version
 
     print(version("alcf-ai"))
+
+
+def _removed_command(name: str, replacement: str) -> None:
+    """Answer a command removed in 1.0 with its replacement."""
+
+    @cli.command(
+        name=name,
+        hidden=True,
+        context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    )
+    def removed() -> None:
+        _print_error(
+            "Removed in alcf-ai 1.0", f"Use `alcf-ai {replacement}` instead of {name}."
+        )
+        raise typer.Exit(2)
+
+
+_removed_command("ls-models", "models ls")
+_removed_command("ls-endpoints", "deployments ls")
+_removed_command("ls-jobs", "deployments ls")
 
 
 @auth_cli.command("login")
@@ -102,7 +149,7 @@ def login_override(
     ),
 ) -> None:
     """
-    Alias for `alcf-tokens login inference`
+    Log in with Globus (same as `alcf-tokens login inference`).
     """
     return login(service="inference", authorize_transfer=authorize_transfer)
 
@@ -110,7 +157,7 @@ def login_override(
 @auth_cli.command("get-access-token")
 def get_access_token() -> None:
     """
-    Alias for `alcf-ai auth get-token inference`
+    Print an inference access token, refreshed if needed.
     """
     return get_token("inference")
 

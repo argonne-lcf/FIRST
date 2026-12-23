@@ -21,6 +21,7 @@ from alcf_ai.agent import (
     AgentModel,
     ConfigLoadError,
     ModelCapabilities,
+    _write_toml,
     build_codex_catalog,
     codex_launch,
     configure_claude,
@@ -61,9 +62,13 @@ def approve_direct_overwrites() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def opencode_v1(monkeypatch: pytest.MonkeyPatch) -> None:
+def agent_versions(monkeypatch: pytest.MonkeyPatch) -> None:
     # Don't depend on whichever opencode is installed on the test host.
     monkeypatch.setattr("alcf_ai.agent.opencode_version", lambda: "1.18.0")
+    # Nor on the installed pi, nor on GitHub for the Codex catalog.
+    monkeypatch.setattr("alcf_ai.agent.pi_version", lambda: "1.11.0")
+    monkeypatch.setattr("alcf_ai.agent.fetch_codex_catalog", _fake_catalog)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
 
 
 @pytest.fixture
@@ -248,6 +253,15 @@ def test_configure_pi(
     assert by_id["openai/gpt-oss-120b"]["thinkingLevelMap"]["high"] == "high"
     assert by_id["openai/gpt-oss-120b"]["thinkingLevelMap"]["max"] is None
     assert by_id["google/gemma-4-31B-it"]["api"] == "openai-completions"
+
+
+def test_configure_pi_avoids_responses_when_pi_sends_an_unusable_session_header(
+    home: Path, models: list[AgentModel]
+) -> None:
+    """Before 0.80.7, only pi's Chat Completions requests carry a usable session."""
+    path = configure_pi(BASE_URL, "tok", models, version="0.79.6")
+    provider = json.loads(path.read_text())["providers"]["alcf-inference-service"]
+    assert {m["api"] for m in provider["models"]} == {"openai-completions"}
 
 
 def test_configure_pi_custom_provider_id(home: Path, models: list[AgentModel]) -> None:
@@ -535,7 +549,11 @@ def test_agent_configure_cli(
     )
     assert result.exit_code == 0, result.output
     assert "openai/gpt-oss-120b" in result.output and "gemma" not in result.output
-    assert "refresh access tokens automatically" in result.output
+    assert "Access tokens refresh automatically" in result.output
+    assert (
+        "opencode -m alcf-inference-service-federated/openai/gpt-oss-120b"
+        in result.output
+    )
     config = json.loads((home / ".config/opencode/opencode.jsonc").read_text())
     assert list(config["provider"]["alcf-inference-service-federated"]["models"]) == [
         "openai/gpt-oss-120b"
@@ -833,7 +851,7 @@ def test_agent_configure_claude_profile_defaults_and_opt_out(
     assert result.exit_code == 0, result.output
     assert (home / ".claude" / "profiles" / "alcf.json").is_file()
     assert not (home / ".claude" / "settings.json").exists()
-    assert "alcf-ai agent run claude --profile alcf" in result.output
+    assert "claude --settings " in result.output
 
     result = runner.invoke(
         cli,
@@ -961,6 +979,10 @@ def test_agent_run_codex_one_shot_and_responses_requirement(
     assert "env_http_headers" not in joined_args
     assert "ALCF_SESSION_ID" not in calls[0]["env"]
     assert not (home / ".codex").exists()
+    # Codex gets real model metadata, from our cache rather than its config.
+    catalog = home / ".cache/alcf-ai/codex-0.134.0/openai~gpt-oss-120b.json"
+    assert f'model_catalog_json="{catalog}"' in joined_args
+    assert json.loads(catalog.read_text())["models"][0]["context_window"] == 65536
 
     result = runner.invoke(
         cli, ["agent", "run", "codex", "-m", "google/gemma-4-31B-it"]
@@ -1222,10 +1244,245 @@ def test_agent_configure_prioritizes_default_without_dropping_models(
     _prepare_agent_cli(sdk_client, monkeypatch)
 
     result = CliRunner().invoke(
-        cli, ["agent", "configure", "claude"], catch_exceptions=False
+        cli, ["agent", "configure", "pi"], catch_exceptions=False
     )
     assert result.exit_code == 0, result.output
-    config = json.loads((home / ".claude" / "profiles" / "alcf.json").read_text())
-    assert config["env"]["ANTHROPIC_MODEL"] == "mistral-large-4"
-    assert "openai/gpt-oss-120b" in result.output
-    assert "mistral-large-4" in result.output
+    config = json.loads((home / ".pi" / "agent" / "models.json").read_text())
+    configured = config["providers"]["alcf-inference-service"]["models"]
+    assert [m["id"] for m in configured] == [
+        "mistral-large-4",
+        "google/gemma-4-31B-it",
+        "openai/gpt-oss-120b",
+    ]
+    assert "--model mistral-large-4" in result.output
+
+
+# --- Upgrading a configuration written by alcf-ai 0.x --------------------------------
+
+LEGACY_BASE = "https://inference-api.alcf.anl.gov/resource_server"
+LEGACY_TARA = "alcf-inference-service-tara-api"
+LEGACY_METIS = "alcf-inference-service-metis-api"
+# A provider the user wrote by hand, with an ID and name of their own.
+HANDWRITTEN = f"{LEGACY_BASE}/minerva/api/v1"
+
+
+def _opencode_provider(cluster: str, model: str) -> dict[str, Any]:
+    return {
+        "name": f"ALCF Inference Service ({cluster}, Direct API)",
+        "options": {"baseURL": f"{LEGACY_BASE}/{cluster}/api/v1"},
+        "models": {model: {}},
+    }
+
+
+def test_opencode_upgrade_replaces_legacy_providers_and_model_refs(
+    home: Path, models: list[AgentModel]
+) -> None:
+    path = home / ".config" / "opencode" / "opencode.jsonc"
+    path.parent.mkdir(parents=True)
+    mine = {"name": "Mine", "options": {"baseURL": HANDWRITTEN}}
+    path.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "model": f"{LEGACY_TARA}/openai/gpt-oss-120b",
+                "agent": {"plan": {"model": f"{LEGACY_METIS}/gpt-oss-120b"}},
+                "provider": {
+                    LEGACY_TARA: _opencode_provider("tara", "openai/gpt-oss-120b"),
+                    LEGACY_METIS: _opencode_provider("metis", "gpt-oss-120b"),
+                    "mine": mine,
+                },
+            }
+        )
+    )
+    configure_opencode(BASE_URL, "tok", models)
+    config = json.loads(path.read_text())
+    federated = "alcf-inference-service-federated"
+    assert set(config["provider"]) == {"mine", federated}
+    assert config["provider"]["mine"] == mine and config["theme"] == "dark"
+    assert config["model"] == f"{federated}/openai/gpt-oss-120b"
+    # The per-cluster upstream name is an alias of the federated model.
+    assert config["agent"]["plan"]["model"] == f"{federated}/openai/gpt-oss-120b"
+
+
+def test_opencode_upgrade_keeps_a_provider_whose_model_is_not_configured(
+    home: Path, models: list[AgentModel], caplog: pytest.LogCaptureFixture
+) -> None:
+    path = home / ".config" / "opencode" / "opencode.jsonc"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "model": f"{LEGACY_TARA}/gone",
+                "provider": {
+                    LEGACY_TARA: _opencode_provider("tara", "gone"),
+                    LEGACY_METIS: _opencode_provider("metis", "gpt-oss-120b"),
+                },
+            }
+        )
+    )
+    configure_opencode(BASE_URL, "tok", models)
+    config = json.loads(path.read_text())
+    assert config["model"] == f"{LEGACY_TARA}/gone"
+    assert LEGACY_TARA in config["provider"] and LEGACY_METIS not in config["provider"]
+    assert f"Kept {LEGACY_TARA}" in caplog.text
+
+
+def test_pi_upgrade_replaces_legacy_providers_and_defaults(
+    home: Path, models: list[AgentModel]
+) -> None:
+    path = home / ".pi" / "agent" / "models.json"
+    path.parent.mkdir(parents=True)
+    mine = {"baseUrl": HANDWRITTEN, "models": []}
+    legacy = {"baseUrl": f"{LEGACY_BASE}/metis/api/v1", "models": []}
+    path.write_text(json.dumps({"providers": {"mine": mine, LEGACY_METIS: legacy}}))
+    settings = path.with_name("settings.json")
+    settings.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "defaultProvider": LEGACY_METIS,
+                "defaultModel": "gpt-oss-120b",
+                "enabledModels": [
+                    f"{LEGACY_METIS}/gpt-oss-120b",
+                    f"{LEGACY_METIS}/*",
+                    "mine/x",
+                ],
+            }
+        )
+    )
+    configure_pi(BASE_URL, "tok", models)
+    providers = json.loads(path.read_text())["providers"]
+    assert set(providers) == {"mine", "alcf-inference-service"}
+    assert providers["mine"] == mine
+    assert json.loads(settings.read_text()) == {
+        "theme": "dark",
+        "defaultProvider": "alcf-inference-service",
+        "defaultModel": "openai/gpt-oss-120b",
+        "enabledModels": [
+            "alcf-inference-service/openai/gpt-oss-120b",
+            "alcf-inference-service/*",
+            "mine/x",
+        ],
+    }
+
+
+@pytest.mark.parametrize("old_model", ["gpt-oss-120b", "gone"])
+def test_codex_upgrade_moves_the_default_to_the_federated_provider(
+    home: Path, models: list[AgentModel], old_model: str
+) -> None:
+    path = home / ".codex" / "alcf.config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        f"""
+model = "{old_model}"
+model_provider = "{LEGACY_METIS}"
+
+[model_providers.{LEGACY_METIS}]
+name = "ALCF Inference Service (Metis, Direct API)"
+base_url = "{LEGACY_BASE}/metis/api/v1"
+
+[model_providers.mine]
+name = "Mine"
+base_url = "{HANDWRITTEN}"
+"""
+    )
+    configure_codex(
+        BASE_URL, "tok", models, version="0.134.0", fetch_catalog=_fake_catalog
+    )
+    config = tomlkit.parse(path.read_text()).unwrap()
+    assert config["model_provider"] == "alcf-inference-service"
+    assert config["model"] == "openai/gpt-oss-120b"
+    assert set(config["model_providers"]) == {"mine", "alcf-inference-service"}
+
+
+def test_toml_differing_only_in_blank_lines_is_left_alone(tmp_path: Path) -> None:
+    path = tmp_path / "alcf-m.config.toml"
+    path.write_text('model = "m"\n\n\n[auth]\ncommand = "c"\n')
+    # Unapproved: a rewrite would prompt.
+    _write_toml(path, tomlkit.parse('model = "m"\n\n[auth]\ncommand = "c"\n'))
+    assert "\n\n\n" in path.read_text()
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_codex_explicit_model_becomes_the_profile_default(
+    home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    monkeypatch.setattr("alcf_ai.agent.codex_version", lambda: "0.134.0")
+    path = home / ".codex" / "alcf.config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text('model = "old"\nmodel_provider = "alcf-inference-service"\n')
+    stale = path.with_name("alcf-tara-ergo.config.toml")
+    stale.write_text(f'base_url = "{LEGACY_BASE}/tara/api/v1"\n')
+
+    catalog = home / ".codex" / "catalogs" / "openai-gpt-oss-120b.json"
+    catalog.parent.mkdir()
+    catalog.write_text("{}")  # generated for an older Codex
+
+    # One prompt for the profile; generated catalogs are replaced silently.
+    result = CliRunner().invoke(
+        cli,
+        ["agent", "configure", "codex", "-m", "gpt-oss-120b"],
+        input="y\n",
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert list(catalog.parent.iterdir()) == [catalog]
+    assert json.loads(catalog.read_text())["models"]
+
+    # Running it again changes nothing: no prompts (no input given), no backups.
+    before = sorted(p.name for p in (home / ".codex").iterdir())
+    for _ in range(2):
+        result = CliRunner().invoke(
+            cli, ["agent", "configure", "codex", "-m", "gpt-oss-120b"], input=""
+        )
+        assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in (home / ".codex").iterdir()) == before
+    assert tomlkit.parse(path.read_text())["model"] == "openai/gpt-oss-120b"
+    assert "1 per-cluster Codex profile(s)" in result.output and stale.exists()
+
+
+# --- Pinning a deployment ------------------------------------------------------------
+
+PINNED = "http://gateway.test/api/deployments/sophia~openai~gpt-oss-120b/v1"
+
+
+@pytest.mark.parametrize("agent", ["claude", "opencode", "codex", "aider"])
+def test_agent_run_can_pin_a_deployment(
+    home: Path,
+    sdk_client: InferenceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    monkeypatch.setattr("alcf_ai.commands.agent.codex_version", lambda: "0.134.0")
+    calls = _capture_exec(monkeypatch)
+    result = CliRunner().invoke(
+        cli,
+        ["agent", "run", agent, "-d", "sophia/openai/gpt-oss-120b"],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    env, args = calls[0]["env"], calls[0]["args"]
+    match agent:
+        case "claude":
+            assert env["ANTHROPIC_BASE_URL"] == PINNED.removesuffix("/v1")
+            assert env["ANTHROPIC_MODEL"] == "openai/gpt-oss-120b"
+        case "opencode":
+            assert PINNED in env["OPENCODE_CONFIG_CONTENT"]
+        case "codex":
+            assert f'base_url="{PINNED}"' in "\n".join(args)
+        case "aider":
+            assert env["OPENAI_API_BASE"] == PINNED
+
+
+def test_agent_run_explains_the_removed_cluster_option(
+    home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    calls = _capture_exec(monkeypatch)
+    result = CliRunner().invoke(
+        cli, ["agent", "run", "claude", "--default-cluster", "tara"]
+    )
+    assert result.exit_code == 2 and "--deployment" in _plain_output(result.output)
+    assert not calls

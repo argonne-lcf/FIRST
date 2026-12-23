@@ -26,7 +26,6 @@ from ._shared import (
     console,
     default_model_name,
     err_console,
-    llm_endpoints,
     model_for,
     print_json,
     with_startup_wait,
@@ -93,7 +92,7 @@ def resolve_target(
             f"[dim]{DEFAULT_MODEL} is unavailable; using {chosen.name} "
             "(choose another with --model)[/]"
         )
-    else:
+    elif not model:
         err_console.print(
             f"[dim]Using model {chosen.name} (choose another with --model)[/]"
         )
@@ -106,7 +105,7 @@ def resolve_target(
     if endpoint is None:
         raise typer.BadParameter(
             f"{chosen.name} supports no chat API (endpoints: "
-            f"{', '.join(llm_endpoints(chosen)) or 'none'})."
+            f"{', '.join(chosen.supported_endpoints) or 'none'})."
         )
     return chosen.name, endpoint
 
