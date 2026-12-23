@@ -108,6 +108,7 @@ def test_configure_opencode_merges_into_existing_config(
     assert configure_opencode(BASE_URL, "tok", models) == path
     config = json.loads(path.read_text())
     assert config["theme"] == "dark" and "other" in config["provider"]
+    assert config["model"] == ("alcf-inference-service-federated/google/gemma-4-31B-it")
 
     provider = config["provider"]["alcf-inference-service-federated"]
     assert provider["options"] == {
@@ -182,6 +183,7 @@ def test_configure_opencode_custom_provider_id(
         BASE_URL, "tok", models, token_helper=HELPER, provider_id="custom.example"
     )
     config = json.loads(path.read_text())
+    assert config["model"] == "custom.example/google/gemma-4-31B-it"
     assert config["provider"]["custom.example"]
     assert config["provider"]["alcf-inference-service-federated"] == existing
     assert config["plugin"] == [
@@ -193,6 +195,53 @@ def test_configure_opencode_custom_provider_id(
             },
         ]
     ]
+
+
+@pytest.mark.parametrize("version", ["1.18.0", "2.0.1"])
+def test_configure_opencode_default_replacement_policy(
+    home: Path, models: list[AgentModel], version: str
+) -> None:
+    path = home / ".config" / "opencode" / "opencode.jsonc"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "model": "other.example/keep",
+                "theme": "dark",
+                "provider": {"other": {"keep": True}},
+                "providers": {"other": {"keep": True}},
+            }
+        )
+    )
+
+    configure_opencode(
+        BASE_URL, "tok", models, version=version, provider_id="custom.example"
+    )
+    config = json.loads(path.read_text())
+    assert config["model"] == "other.example/keep"
+    assert config["theme"] == "dark"
+    assert config["provider"]["other"] == {"keep": True}
+    assert config["providers"]["other"] == {"keep": True}
+
+    first = path.read_bytes()
+    configure_opencode(
+        BASE_URL, "tok", models, version=version, provider_id="custom.example"
+    )
+    assert path.read_bytes() == first
+
+    configure_opencode(
+        BASE_URL,
+        "tok",
+        models,
+        version=version,
+        provider_id="custom.example",
+        replace_default=True,
+    )
+    config = json.loads(path.read_text())
+    assert config["model"] == "custom.example/google/gemma-4-31B-it"
+    assert config["theme"] == "dark"
+    assert config["provider"]["other"] == {"keep": True}
+    assert config["providers"]["other"] == {"keep": True}
 
 
 def test_configure_pi_token_helper(home: Path, models: list[AgentModel]) -> None:
@@ -235,6 +284,9 @@ def test_configure_pi(
     monkeypatch.setenv("ALCF_SESSION_ID", "legacy-must-not-be-used")
     path = configure_pi(BASE_URL, "tok", models)
     provider = json.loads(path.read_text())["providers"]["alcf-inference-service"]
+    settings = json.loads(path.with_name("settings.json").read_text())
+    assert settings["defaultProvider"] == "alcf-inference-service"
+    assert settings["defaultModel"] == "google/gemma-4-31B-it"
     assert provider["baseUrl"] == "http://gateway.test/api/federated/v1"
     assert "headers" not in provider
     assert provider["compat"] == {
@@ -258,6 +310,61 @@ def test_configure_pi_custom_provider_id(home: Path, models: list[AgentModel]) -
     assert (
         providers["custom.example"]["baseUrl"] == "http://gateway.test/api/federated/v1"
     )
+
+    settings = json.loads(path.with_name("settings.json").read_text())
+    assert settings["defaultProvider"] == "custom.example"
+    assert settings["defaultModel"] == "google/gemma-4-31B-it"
+
+
+def test_configure_pi_default_replacement_policy(
+    home: Path, models: list[AgentModel]
+) -> None:
+    path = home / ".pi" / "agent" / "models.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"providers": {"other": {"keep": True}}}))
+    settings_path = path.with_name("settings.json")
+    settings_path.write_text(
+        json.dumps(
+            {
+                "defaultProvider": "other",
+                "defaultModel": "keep",
+                "theme": "dark",
+            }
+        )
+    )
+
+    assert configure_pi(BASE_URL, "tok", models, provider_id="custom.example") == path
+    settings = json.loads(settings_path.read_text())
+    assert settings == {
+        "defaultProvider": "other",
+        "defaultModel": "keep",
+        "theme": "dark",
+    }
+    assert json.loads(path.read_text())["providers"]["other"] == {"keep": True}
+
+    first = (path.read_bytes(), settings_path.read_bytes())
+    configure_pi(BASE_URL, "tok", models, provider_id="custom.example")
+    assert (path.read_bytes(), settings_path.read_bytes()) == first
+
+    configure_pi(
+        BASE_URL,
+        "tok",
+        models,
+        provider_id="custom.example",
+        replace_default=True,
+    )
+    settings = json.loads(settings_path.read_text())
+    assert settings["defaultProvider"] == "custom.example"
+    assert settings["defaultModel"] == "google/gemma-4-31B-it"
+    assert settings["theme"] == "dark"
+
+    del settings["defaultModel"]
+    settings_path.write_text(json.dumps(settings))
+    configure_pi(BASE_URL, "tok", models, provider_id="custom.example")
+    settings = json.loads(settings_path.read_text())
+    assert settings["defaultProvider"] == "custom.example"
+    assert settings["defaultModel"] == "google/gemma-4-31B-it"
+    assert settings["theme"] == "dark"
 
 
 def _fake_catalog(version: str) -> tuple[dict[str, Any], str]:
@@ -304,8 +411,8 @@ def test_configure_codex_splits_providers_by_wire_api(
     assert providers["alcf-inference-service-chat"]["wire_api"] == "chat"
     for provider in providers.values():
         assert "env_http_headers" not in provider
-    assert config["model"] == "openai/gpt-oss-120b"
-    assert config["model_provider"] == "alcf-inference-service"
+    assert config["model"] == "google/gemma-4-31B-it"
+    assert config["model_provider"] == "alcf-inference-service-chat"
 
     catalog = json.loads(
         (home / ".codex" / "catalogs" / "openai-gpt-oss-120b.json").read_text()
@@ -323,6 +430,54 @@ def test_configure_codex_splits_providers_by_wire_api(
     )
     assert profile["model_provider"] == "alcf-inference-service"
     assert (home / ".codex" / "alcf-google-gemma-4-31B-it.config.toml").exists()
+
+
+def test_configure_codex_default_replacement_uses_original_model_order(
+    home: Path, models: list[AgentModel]
+) -> None:
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        'model = "keep"\nmodel_provider = "mine"\nunrelated = "preserved"\n'
+    )
+
+    configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version="0.90.0",
+        fetch_catalog=_fake_catalog,
+        profile=None,
+    )
+    config = tomlkit.parse(path.read_text())
+    assert config["model"] == "keep"
+    assert config["model_provider"] == "mine"
+    assert config["unrelated"] == "preserved"
+
+    first = path.read_bytes()
+    configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version="0.90.0",
+        fetch_catalog=_fake_catalog,
+        profile=None,
+    )
+    assert path.read_bytes() == first
+
+    configure_codex(
+        BASE_URL,
+        "tok",
+        models,
+        version="0.90.0",
+        fetch_catalog=_fake_catalog,
+        profile=None,
+        replace_default=True,
+    )
+    config = tomlkit.parse(path.read_text())
+    assert config["model"] == "google/gemma-4-31B-it"
+    assert config["model_provider"] == "alcf-inference-service-chat"
+    assert config["unrelated"] == "preserved"
 
 
 @pytest.mark.parametrize(
@@ -480,6 +635,63 @@ def test_configure_claude(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert config["env"]["ANTHROPIC_AUTH_TOKEN"] == "tok"
 
 
+def test_configure_claude_default_replacement_policy(
+    home: Path, models: list[AgentModel]
+) -> None:
+    second = AgentModel(
+        id="second/messages",
+        name="Second",
+        context_window=None,
+        endpoints=("messages",),
+        capabilities=ModelCapabilities(),
+    )
+    claude_models = [second, *(m for m in models if m.supports_messages)]
+    path = home / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "env": {
+                    "FOO": "1",
+                    "ANTHROPIC_MODEL": "keep",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "keep-opus",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "keep-sonnet",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "keep-haiku",
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "12345",
+                },
+            }
+        )
+    )
+
+    configure_claude(BASE_URL, "tok", claude_models, profile=None)
+    config = json.loads(path.read_text())
+    assert config["theme"] == "dark"
+    assert config["env"]["FOO"] == "1"
+    assert config["env"]["ANTHROPIC_MODEL"] == "keep"
+    assert config["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "keep-opus"
+    assert config["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "keep-sonnet"
+    assert config["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "keep-haiku"
+    assert config["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "12345"
+
+    first = path.read_bytes()
+    configure_claude(BASE_URL, "tok", claude_models, profile=None)
+    assert path.read_bytes() == first
+
+    configure_claude(BASE_URL, "tok", claude_models, profile=None, replace_default=True)
+    config = json.loads(path.read_text())
+    assert config["theme"] == "dark"
+    assert config["env"]["FOO"] == "1"
+    for key in (
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ):
+        assert config["env"][key] == "second/messages"
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in config["env"]
+
+
 def test_agent_configure_claude_rejects_models_without_messages(
     home: Path, sdk_client: InferenceClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -541,6 +753,33 @@ def test_agent_configure_cli(
         "openai/gpt-oss-120b"
     ]
     assert config["plugin"] == [["alcf-ai-opencode-plugin", {"tokenHelper": HELPER}]]
+
+
+@pytest.mark.parametrize("agent", ["opencode", "codex", "pi", "claude"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_agent_configure_passes_only_explicit_model_replacement(
+    home: Path,
+    sdk_client: InferenceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+    explicit: bool,
+) -> None:
+    _prepare_agent_cli(sdk_client, monkeypatch)
+    monkeypatch.setenv("ALCF_AI_MODEL", "gpt-oss-120b")
+    calls: list[dict[str, Any]] = []
+
+    def fake_configurator(*args: Any, **kwargs: Any) -> Path:
+        calls.append(kwargs)
+        return home / f"{agent}.json"
+
+    monkeypatch.setattr(f"alcf_ai.commands.agent.configure_{agent}", fake_configurator)
+    args = ["agent", "configure", agent]
+    if explicit:
+        args.extend(["-m", "gpt-oss-120b"])
+
+    result = CliRunner().invoke(cli, args, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert calls[0]["replace_default"] is explicit
 
 
 @pytest.mark.parametrize("agent", ["opencode", "codex", "pi", "claude"])
@@ -626,6 +865,7 @@ def test_configure_opencode_v2_schema(home: Path, models: list[AgentModel]) -> N
 
     configure_opencode(BASE_URL, "tok", models, token_helper=HELPER, version="2.0.1")
     config = json.loads(path.read_text())
+    assert config["model"] == ("alcf-inference-service-federated/google/gemma-4-31B-it")
     assert config["provider"] == {"other": {}}
     assert "plugin" not in config
     assert config["plugins"] == [
@@ -653,6 +893,7 @@ def test_configure_opencode_v2_custom_provider_id(
     )
 
     config = json.loads(path.read_text())
+    assert config["model"] == "custom.example/google/gemma-4-31B-it"
     assert list(config["providers"]) == ["custom.example"]
     assert config["plugins"] == [
         {

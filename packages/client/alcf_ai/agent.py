@@ -526,6 +526,7 @@ def configure_opencode(
     token_helper: list[str] | None = None,
     version: str | None = None,
     provider_id: str | None = None,
+    replace_default: bool = False,
 ) -> Path:
     """
     Register the gateway as an opencode provider, in opencode 2's native
@@ -536,6 +537,8 @@ def configure_opencode(
     _update_opencode_config(
         config, base_url, api_key, models, token_helper, version, provider_id
     )
+    if replace_default or not config.get("model"):
+        config["model"] = f"{provider_id or OPENCODE_PROVIDER_KEY}/{models[0].id}"
 
     _write_json(path, config)
     _clear_opencode_plugin_cache()
@@ -595,6 +598,7 @@ def configure_pi(
     *,
     token_helper: list[str] | None = None,
     provider_id: str | None = None,
+    replace_default: bool = False,
 ) -> Path:
     path = Path.home() / ".pi" / "agent" / "models.json"
     config = _load_json(path)
@@ -612,7 +616,15 @@ def configure_pi(
         },
         "models": [pi_model_entry(m) for m in models],
     }
+    settings_path = path.with_name("settings.json")
+    settings = _load_json(settings_path)
+    if replace_default or not (
+        settings.get("defaultProvider") and settings.get("defaultModel")
+    ):
+        settings["defaultProvider"] = provider_id or PROVIDER_KEY
+        settings["defaultModel"] = models[0].id
     _write_json(path, config)
+    _write_json(settings_path, settings)
     return path
 
 
@@ -756,6 +768,7 @@ def configure_codex(
     fetch_catalog: CatalogFetcher = fetch_codex_catalog,
     profile: str | None = "alcf",
     provider_id: str | None = None,
+    replace_default: bool = False,
 ) -> Path:
     """
     Register the gateway as Codex model providers and generate a version-matched
@@ -835,13 +848,26 @@ def configure_codex(
 
     # Preserve existing models unless Codex can no longer serve the default.
     if assignments:
-        if "model" not in config or replace_incompatible_default:
-            config["model"] = assignments[0][0].id
-            config["model_provider"] = assignments[0][1]
+        if (
+            replace_default
+            or not config.get("model")
+            or not config.get("model_provider")
+            or replace_incompatible_default
+        ):
+            new_default_model, new_default_provider = next(
+                (
+                    m,
+                    base_provider_id if m.supports_responses else chat_provider_id,
+                )
+                for m in models
+                if not responses_only or m.supports_responses
+            )
+            config["model"] = new_default_model.id
+            config["model_provider"] = new_default_provider
             if replace_incompatible_default:
                 logger.warning(
                     f"Replacing incompatible default model {default_model_id!r} "
-                    f"with {assignments[0][0].id!r} for Codex {version}."
+                    f"with {new_default_model.id!r} for Codex {version}."
                 )
         elif provider_id is not None:
             model_id = str(config["model"])
@@ -981,6 +1007,7 @@ def configure_claude(
     *,
     token_helper: list[str] | None = None,
     profile: str | None = "alcf",
+    replace_default: bool = False,
 ) -> Path:
     """
     Point Claude Code at the federated Anthropic Messages route, with the
@@ -999,8 +1026,19 @@ def configure_claude(
     default = models[0]
 
     env = config.setdefault("env", {})
-    env.update(claude_environment(base_url, api_key, default))
-    if not default.context_window:
+    environment = claude_environment(base_url, api_key, default)
+    preserve_default = not replace_default and bool(env.get("ANTHROPIC_MODEL"))
+    if preserve_default:
+        for key in (
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+        ):
+            environment.pop(key, None)
+    env.update(environment)
+    if not preserve_default and not default.context_window:
         env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
     if token_helper:
         env.pop("ANTHROPIC_AUTH_TOKEN", None)
@@ -1029,6 +1067,7 @@ class Configurator(Protocol):
         models: list[AgentModel],
         *,
         token_helper: list[str] | None = None,
+        replace_default: bool = False,
     ) -> Path: ...
 
 
