@@ -88,7 +88,7 @@ def source_path(path: Path, collection_id: str | None) -> Path:
 
 
 # Canonical catalog Model backed by Tara; federated inference selects its deployment.
-DEFAULT_MODEL = "mistral-large-4"
+DEFAULT_MODEL = "nemochonk-flash"
 
 
 def default_model_name() -> str:

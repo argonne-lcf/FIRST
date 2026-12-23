@@ -97,7 +97,7 @@ def run(
         typer.Option(
             "--default-model",
             "-m",
-            help="Model for the agent (default: $ALCF_AI_MODEL or mistral-large-4)",
+            help="Model for the agent (default: $ALCF_AI_MODEL or nemochonk-flash)",
         ),
     ] = None,
     provider_id: Annotated[
